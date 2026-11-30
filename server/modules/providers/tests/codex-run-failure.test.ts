@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
-import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { Codex } from '@openai/codex-sdk';
-import type { Thread, ThreadEvent } from '@openai/codex-sdk';
+import type { Thread, ThreadEvent, ThreadOptions } from '@openai/codex-sdk';
 
-import { sessionRuntimeFailuresDb } from '@/modules/database/index.js';
+import { sessionRuntimeFailuresDb, sessionsDb } from '@/modules/database/index.js';
 import { codexRuntime } from '@/modules/providers/list/codex/codex-runtime.provider.js';
 import type { NormalizedMessage, ProviderRuntimeContext, SessionRuntimeFailure } from '@/shared/index.js';
 import { createNormalizedMessage } from '@/shared/index.js';
@@ -14,11 +14,17 @@ import { createNormalizedMessage } from '@/shared/index.js';
 const reply: ThreadEvent = { type: 'item.completed', item: { type: 'agent_message', id: 'reply', text: 'Done' } };
 const complete: ThreadEvent = { type: 'turn.completed', usage: { input_tokens: 1, output_tokens: 1, cached_input_tokens: 0, cache_write_input_tokens: 0, reasoning_output_tokens: 0 } };
 
-async function runFixture(t: test.TestContext, thread: Thread) {
+async function runFixture(
+  t: test.TestContext,
+  thread: Thread | ((options: ThreadOptions) => Thread),
+  resumeThread?: (id: string, options: ThreadOptions) => Thread,
+  onFrame?: (frame: NormalizedMessage) => void,
+) {
   const frames: NormalizedMessage[] = [];
   const failures: SessionRuntimeFailure[] = [];
   const logs: unknown[][] = [];
-  t.mock.method(Codex.prototype, 'startThread', () => thread);
+  t.mock.method(Codex.prototype, 'startThread', typeof thread === 'function' ? thread : () => thread);
+  if (resumeThread) t.mock.method(Codex.prototype, 'resumeThread', resumeThread);
   t.mock.method(sessionRuntimeFailuresDb, 'record', (failure: SessionRuntimeFailure) => failures.push(failure));
   t.mock.method(console, 'error', (...args: unknown[]) => logs.push(args));
   const context: ProviderRuntimeContext = {
@@ -33,7 +39,10 @@ async function runFixture(t: test.TestContext, thread: Thread) {
     },
   };
   await codexRuntime.run('PRIVATE USER PROMPT', { sessionId: 'app-failure', cwd: process.cwd() }, {
-    isWebSocketWriter: true, send: (frame) => frames.push(frame as NormalizedMessage),
+    isWebSocketWriter: true, send: (frame) => {
+      frames.push(frame as NormalizedMessage);
+      onFrame?.(frame as NormalizedMessage);
+    },
   }, context);
   return { frames, failures, logs };
 }
@@ -147,5 +156,109 @@ for (const mode of ['exit-zero', 'exit-error', 'signal'] as const) {
       assert.equal(result.failures[0].diagnostics.signal, mode === 'signal' ? 'SIGTERM' : null);
       assert.doesNotMatch(JSON.stringify(result), /PRIVATE STDERR|PRIVATE USER PROMPT/);
     } finally { await rm(root, { recursive: true, force: true }); }
+  });
+}
+
+
+for (const mode of ['resume', 'partial-resume', 'second-disconnect', 'already-complete', 'wrong-prompt', 'structured-auth-error', 'stop'] as const) {
+  test(`Codex SDK interrupted turn: ${mode}`, async (t) => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'codex-resume-fixture-'));
+    try {
+      const executable = path.join(root, 'codex-fixture');
+      const launches = path.join(root, 'launches.jsonl');
+      const nativeId = '01a22b8b-7f14-7d52-9ef7-871f2a902606';
+      const priorHome = process.env.CODEX_HOME;
+      process.env.CODEX_HOME = root;
+      t.after(() => {
+        if (priorHome === undefined) delete process.env.CODEX_HOME;
+        else process.env.CODEX_HOME = priorHome;
+      });
+      await writeFile(executable, String.raw`#!${process.execPath}
+const fs = require('node:fs');
+const path = require('node:path');
+const mode = ${JSON.stringify(mode)};
+const id = ${JSON.stringify(nativeId)};
+const root = ${JSON.stringify(root)};
+const args = process.argv.slice(2);
+const resumed = args.includes('resume');
+let prompt = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (chunk) => { prompt += chunk; });
+process.stdin.on('end', () => {
+  fs.appendFileSync(${JSON.stringify(launches)}, JSON.stringify({ args, prompt }) + '\n');
+  const timestamp = new Date().toISOString();
+  const dir = path.join(root, 'sessions', ...timestamp.slice(0, 10).split('-'));
+  fs.mkdirSync(dir, { recursive: true });
+  const write = (type, payload) => fs.appendFileSync(
+    path.join(dir, 'rollout-test-' + id + '.jsonl'),
+    JSON.stringify({ timestamp, type, payload }) + '\n',
+  );
+  const send = (type, payload = {}) => console.log(JSON.stringify({ type, ...payload }));
+  const turn_id = resumed ? 'resume-id' : 'first-id';
+  if (!resumed) write('session_meta', { id });
+  write('event_msg', { type: 'task_started', turn_id });
+  write('response_item', { type: 'message', role: 'user',
+    content: [{ type: 'input_text', text: mode === 'wrong-prompt' ? 'A different request' : prompt }] });
+  write('event_msg', { type: 'item_completed', turn_id,
+    item: { type: 'UserMessage', content: [{ type: 'text', text: prompt }] } });
+  send('thread.started', { thread_id: id });
+  send('turn.started');
+  if (mode === 'already-complete') {
+    write('response_item', { type: 'message', role: 'assistant', phase: 'final_answer',
+      content: [{ type: 'output_text', text: 'Already done' }] });
+  }
+  if (mode === 'structured-auth-error') {
+    send('turn.failed', { error: { message: 'Unauthorized' } });
+  }
+  if (mode === 'partial-resume') {
+    send('item.completed', { item: { id: 'step', type: 'command_execution',
+      command: 'fixture-only', aggregated_output: 'existing state', status: 'completed', exit_code: 0 } });
+  }
+  if (resumed && (mode === 'resume' || mode === 'partial-resume')) {
+    send('item.completed', { item: { id: 'reply', type: 'agent_message', text: 'Recovered reply' } });
+    send('turn.completed', { usage: { input_tokens: 1, output_tokens: 1, cached_input_tokens: 0 } });
+  } else {
+    process.exitCode = 1;
+  }
+});
+`);
+      await chmod(executable, 0o700);
+      t.mock.method(sessionsDb, 'getSessionByProviderSessionId', () => null);
+      const fixture = new Codex({ codexPathOverride: executable });
+      const resume = fixture.resumeThread.bind(fixture);
+      const result = await runFixture(t, fixture.startThread.bind(fixture), resume, (frame) => {
+        if (mode === 'stop' && frame.kind === 'session_created') codexRuntime.abort('app-failure');
+      });
+      const attempts = (await readFile(launches, 'utf8')).trim().split('\n')
+        .map((line) => JSON.parse(line) as { args: string[]; prompt: string });
+      const recovered = mode === 'resume' || mode === 'partial-resume';
+      const attemptedResume = recovered || mode === 'second-disconnect';
+      assert.equal(attempts.length, attemptedResume ? 2 : 1);
+      assert.equal(attempts[0].prompt, 'PRIVATE USER PROMPT');
+      assert.equal(result.frames.filter((frame) => frame.kind === 'session_created').length, 1);
+      const completion = result.frames.filter((frame) => frame.kind === 'complete');
+      assert.equal(completion.length, mode === 'stop' ? 0 : 1);
+      if (attemptedResume) {
+        assert.ok(attempts[1].args.includes('resume'));
+        const resumeOffset = attempts[1].args.indexOf('resume');
+        assert.equal(attempts[1].args[resumeOffset + 1], nativeId);
+        assert.deepEqual(attempts[1].args.slice(0, resumeOffset), attempts[0].args);
+        assert.match(attempts[1].prompt, /Continue the user request/);
+        assert.match(attempts[1].prompt, /Do not repeat completed actions/);
+        assert.doesNotMatch(attempts[1].prompt, /PRIVATE USER PROMPT/);
+        assert.equal(result.frames.filter((frame) =>
+          frame.kind === 'status' && frame.text === 'Resuming Codex').length, 1);
+      }
+      assert.equal(result.failures.length, recovered || mode === 'stop' ? 0 : 1);
+      if (recovered) {
+        assert.equal(completion[0].exitCode, 0);
+        assert.equal(completion[0].actualSessionId, nativeId);
+      } else if (mode !== 'stop') {
+        assert.equal(completion[0].exitCode, 1);
+        assert.equal(result.failures[0].diagnostics.exitCode, 1);
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 }

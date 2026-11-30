@@ -1,5 +1,6 @@
 import fsSync from 'node:fs';
 import fsp from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 
@@ -45,6 +46,13 @@ const SUBAGENT_LOOKUP_PARENT_LEVELS = 2;
  * every load costs far more than it shows.
  */
 const MAX_TRANSMITTED_SUBAGENT_ACTIVITIES = 200;
+
+/** The Codex runtime sends this continuation; history renders it as a status note. */
+export const CODEX_STREAM_RESUME_PROMPT = [
+  'Continue the user request immediately before this message. The connection closed during the previous turn.',
+  'Inspect the conversation, tool results, and current state first. Continue only the remaining work within the original request.',
+  'Do not repeat completed actions. If you cannot verify the outcome of an external or irreversible action, ask the user before repeating it.',
+].join(' ');
 
 type CodexHistoryResult = {
   messages: AnyRecord[];
@@ -1089,6 +1097,66 @@ async function findFileWithSuffix(directory: string, suffix: string, depth: numb
   return null;
 }
 
+/**
+ * The Codex runtime checks the physical rollout before continuing a lost stream.
+ * Require the current turn's exact stored prompt and no saved completion.
+ */
+export async function hasInterruptedCodexTurn(
+  threadId: string,
+  startedAt: string,
+  expectedPrompt: string,
+): Promise<boolean> {
+  try {
+    const indexed = sessionsDb.getSessionByProviderSessionId(threadId);
+    const date = new Date(startedAt);
+    // First turns can fail before the CloudCLI session watcher indexes them.
+    const home = process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
+    const day = startedAt.slice(0, 10).split('-');
+    const localDay = [date.getFullYear(), date.getMonth() + 1, date.getDate()]
+      .map((value) => String(value).padStart(2, '0'));
+    const rollout = (indexed?.provider === PROVIDER && indexed.jsonl_path)
+      || await findFileWithSuffix(path.join(home, 'sessions', ...day), `-${threadId}.jsonl`, 0)
+      || await findFileWithSuffix(path.join(home, 'sessions', ...localDay), `-${threadId}.jsonl`, 0);
+    if (!rollout) return false;
+
+    let currentTurn = false;
+    let promptMatches = false;
+    let finished = false;
+    const file = await fsp.open(rollout, 'r');
+    try {
+      for await (const line of file.readLines()) {
+        if (!line.trim()) continue;
+        const entry = readObjectRecord(JSON.parse(line));
+        const payload = readObjectRecord(entry?.payload);
+        if (!payload) continue;
+        if (entry?.type === 'event_msg' && payload.type === 'task_started') {
+          currentTurn = typeof entry.timestamp === 'string' && Date.parse(entry.timestamp) >= date.getTime();
+          promptMatches = false;
+          finished = false;
+        }
+        if (!currentTurn) continue;
+        if (entry?.type === 'event_msg') {
+          if (payload.type === 'user_message') {
+            promptMatches = typeof payload.message === 'string' && payload.message.trim() === expectedPrompt.trim();
+          }
+          if (['task_complete', 'turn_aborted', 'thread_rolled_back'].includes(String(payload.type))) finished = true;
+        } else if (entry?.type === 'response_item' && payload.type === 'message') {
+          if (payload.role === 'user') {
+            promptMatches = extractCodexTextContent(payload.content).trim() === expectedPrompt.trim();
+          }
+          if (payload.role === 'assistant' && payload.phase === 'final_answer') finished = true;
+        }
+      }
+    } finally {
+      await file.close();
+    }
+    return currentTurn && promptMatches && !finished;
+  } catch {
+    // An unreadable or unfamiliar rollout cannot establish a safe resume point.
+    return false;
+  }
+}
+
 type CodexSubagentTranscript = {
   activity: SubagentActivity[];
   nickname?: string;
@@ -1361,6 +1429,25 @@ async function getCodexSessionMessages(sessionId: string): Promise<CodexHistoryR
   /** Turns whose prompt already carries the anchor, so only the first does. */
   const anchoredTurnIds = new Set<string>();
 
+  const pushUserMessage = (content: string, timestamp: string, turnId?: string, images?: unknown[]) => {
+    if (content === CODEX_STREAM_RESUME_PROMPT && !images?.length) {
+      messages.push({ type: 'status_note', timestamp, content: 'Codex resumed after a connection interruption' });
+      return;
+    }
+
+    // Anchor only the first prompt of a turn. Edit and fork operate on the
+    // whole turn, which can contain further user prompts queued during a run.
+    const isFirstPromptOfTurn = turnId !== undefined && !anchoredTurnIds.has(turnId);
+    if (isFirstPromptOfTurn) anchoredTurnIds.add(turnId);
+    messages.push({
+      type: 'user',
+      timestamp,
+      message: { role: 'user', content },
+      ...(images?.length ? { images } : {}),
+      ...(isFirstPromptOfTurn ? { turnId } : {}),
+    });
+  };
+
   /** Emits a tool_result row unless the call already produced one. */
   const pushToolResult = (callId: string, timestamp: string, output: string, isError: boolean) => {
     if (completedExecCalls.has(callId)) {
@@ -1479,45 +1566,14 @@ async function getCodexSessionMessages(sessionId: string): Promise<CodexHistoryR
           const content = extractCodexTextContent(item.content);
           const images = extractCodexTypedUserImages(item.content);
           if (content.trim() || images?.length) {
-            // Only the first prompt of a turn is anchored, matching the legacy
-            // `user_message` branch below: a turn can hold several prompts and
-            // the edit cut is per turn.
-            const turnId = readNonEmptyString(payload.turn_id)
-              ?? turns.getCurrentTurnId();
-            const isFirstPromptOfTurn = Boolean(turnId) && !anchoredTurnIds.has(turnId as string);
-            if (isFirstPromptOfTurn) {
-              anchoredTurnIds.add(turnId as string);
-            }
-            const row: AnyRecord = {
-              type: 'user',
-              timestamp,
-              message: { role: 'user', content },
-              ...(images ? { images } : {}),
-              ...(isFirstPromptOfTurn ? { turnId } : {}),
-            };
-            messages.push(row);
+            pushUserMessage(content, timestamp, readNonEmptyString(payload.turn_id) ?? turns.getCurrentTurnId(), images);
           }
         }
         continue;
       }
 
       if (isVisibleCodexUserMessage(payload)) {
-        // Only the first prompt of a turn is anchored. A turn can hold more
-        // than one — a follow-up queued while the turn was running is written
-        // into it — and the cut is per turn, so anchoring the second would
-        // quietly take the first with it when the user edited only the second.
-        const turnId = turns.getCurrentTurnId();
-        const isFirstPromptOfTurn = Boolean(turnId) && !anchoredTurnIds.has(turnId as string);
-        if (isFirstPromptOfTurn) {
-          anchoredTurnIds.add(turnId as string);
-        }
-        messages.push({
-          type: 'user',
-          timestamp,
-          message: { role: 'user', content: payload.message },
-          images: extractCodexUserImages(payload),
-          ...(isFirstPromptOfTurn ? { turnId } : {}),
-        });
+        pushUserMessage(payload.message, timestamp, turns.getCurrentTurnId(), extractCodexUserImages(payload));
       }
       continue;
     }

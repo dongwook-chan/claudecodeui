@@ -12,6 +12,7 @@
  */
 
 import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import { Codex } from '@openai/codex-sdk';
 import type { ModelReasoningEffort, Thread, ThreadOptions } from '@openai/codex-sdk';
 
@@ -28,6 +29,20 @@ import type { AnyRecord, ProviderRuntimeContext, ProviderRuntimeWriter, SessionR
 
 import { codexAppServer } from './codex-app-server.client.js';
 import { createCodexProcessEnv, resolveCodexCli } from './codex-cli.js';
+import { CODEX_STREAM_RESUME_PROMPT, hasInterruptedCodexTurn } from './codex-sessions.provider.js';
+
+const STREAM_RESUME_DELAY_MS = 1_000;
+
+// A synthesized SDK exit can follow an interrupted stream without a provider
+// error event. Leave reported authentication, quota, and policy errors visible.
+function canResumeCodexStream(error?: Error): boolean {
+  if (!error) return true;
+  if (/\b(?:unauthorized|forbidden|usage limit|rate limit|context window|permission denied|approval required|not logged in)\b|\b(?:HTTP|status(?: code)?)\s*[:=]?\s*(?:401|403|429)\b/i.test(error.message)) {
+    return false;
+  }
+  return /^Codex Exec exited with code 1:/.test(error.message)
+    || /\b(?:ECONNRESET|ECONNREFUSED|ETIMEDOUT|EPIPE|UND_ERR_[A-Z_]+)\b|stream disconnected|connection (?:closed|reset)/i.test(error.message);
+}
 
 type ActiveCodexSession = {
   thread: Thread;
@@ -420,79 +435,115 @@ async function queryCodex(
     const turnInput = normalizedImages.length > 0
       ? buildCodexInputItems(promptWithImageFallback, normalizedImages, workingDirectory)
       : promptWithFiles;
-    const streamedTurn = await thread.runStreamed(turnInput, {
-      signal: abortController.signal
-    });
+    let streamError: Error | undefined;
+    for (let attempt = 0; ; attempt++) {
+      let sawTurnStarted = false;
+      streamError = undefined;
+      try {
+        const streamedTurn = await thread.runStreamed(attempt === 0 ? turnInput : CODEX_STREAM_RESUME_PROMPT, {
+          signal: abortController.signal
+        });
 
-    for await (const event of streamedTurn.events) {
-      eventCount += 1;
-      lastEventType = event.type;
-      if (event.type === 'turn.completed') sawTurnCompleted = true;
-      if (event.type === 'item.completed' && event.item.type === 'agent_message' && event.item.text.trim()) {
-        sawAssistantMessage = true;
-      }
-      // Capture thread/session id lazily from the stream (Codex emits this asynchronously).
-      if (event.type === 'thread.started') {
-        const discoveredSessionId = event.thread_id || null;
-        if (discoveredSessionId && !capturedSessionId) {
-          capturedSessionId = discoveredSessionId;
-          registerSession(sessionKey());
+        for await (const event of streamedTurn.events) {
+          eventCount += 1;
+          lastEventType = event.type;
+          if (event.type === 'turn.started') sawTurnStarted = true;
+          if (event.type === 'turn.completed') sawTurnCompleted = true;
+          if (event.type === 'item.completed' && event.item.type === 'agent_message' && event.item.text.trim()) {
+            sawAssistantMessage = true;
+          }
+          // Capture thread/session id lazily from the stream (Codex emits this asynchronously).
+          if (event.type === 'thread.started') {
+            const discoveredSessionId = event.thread_id || null;
+            if (discoveredSessionId && !capturedSessionId) {
+              capturedSessionId = discoveredSessionId;
+              registerSession(sessionKey());
 
-          if (ws.setSessionId && typeof ws.setSessionId === 'function') {
-            ws.setSessionId(capturedSessionId);
+              if (ws.setSessionId && typeof ws.setSessionId === 'function') {
+                ws.setSessionId(capturedSessionId);
+              }
+
+              if (!providerSessionId && !sessionCreatedSent) {
+                sessionCreatedSent = true;
+                sendMessage(ws, createNormalizedMessage({ kind: 'session_created', newSessionId: capturedSessionId, sessionId: capturedSessionId, provider: 'codex' }));
+              }
+            }
           }
 
-          if (!providerSessionId && !sessionCreatedSent) {
-            sessionCreatedSent = true;
-            sendMessage(ws, createNormalizedMessage({ kind: 'session_created', newSessionId: capturedSessionId, sessionId: capturedSessionId, provider: 'codex' }));
+          // Check if session was aborted
+          if (abortController.signal.aborted) {
+            break;
+          }
+          if (sessionKey()) {
+            const session = activeCodexSessions.get(sessionKey() || '');
+            if (session?.status === 'aborted') {
+              break;
+            }
+          }
+
+          // Progress events used to be dropped, so a long shell command or a
+          // growing plan showed nothing until it finished. They are forwarded now;
+          // every item carries a stable id, so the client replaces the row it
+          // already has rather than stacking a new one per tick. Text items are
+          // still skipped mid-flight because assistant prose arrives through the
+          // separate streaming path.
+          if (
+            (event.type === 'item.started' || event.type === 'item.updated')
+            && !PROGRESSIVE_CODEX_ITEM_TYPES.has(event.item?.type)
+          ) {
+            continue;
+          }
+
+          // A new exec starts its SDK item counter over. Keep its live progress
+          // rows distinct from the interrupted attempt's rows.
+          const transformed = transformCodexEvent(attempt > 0 && 'item' in event
+            ? { ...event, item: { ...event.item, id: `${runId}-resume-${event.item.id}` } }
+            : event);
+
+          // Normalize the transformed event into NormalizedMessage(s) via adapter
+          const normalizedMsgs = context.normalizeMessage(transformed, capturedSessionId || sessionId || null);
+          for (const msg of normalizedMsgs) {
+            if (msg.kind === 'error' && (event.type === 'turn.failed' || event.type === 'error')) errorSurfaced = true;
+            sendMessage(ws, msg);
+          }
+
+          if ((event.type === 'turn.failed' || event.type === 'error') && !terminalFailure) {
+            terminalFailure = event.type === 'turn.failed' ? event.error : new Error(event.message);
+          }
+
+          // Extract and send token usage if available (normalized to match Claude format)
+          if (event.type === 'turn.completed') {
+            const tokenBudget = extractCodexTokenBudget(event);
+            if (tokenBudget) {
+              sendMessage(ws, createNormalizedMessage({ kind: 'status', text: 'token_budget', tokenBudget, sessionId: capturedSessionId || sessionId || null, provider: 'codex' }));
+            }
           }
         }
+      } catch (error) {
+        streamError = error instanceof Error ? error : new Error(String(error));
       }
 
-      // Check if session was aborted
-      if (abortController.signal.aborted) {
+      if (attempt > 0 || abortController.signal.aborted || !sawTurnStarted || sawTurnCompleted
+        || terminalFailure || !capturedSessionId || !canResumeCodexStream(streamError)) {
         break;
       }
-      if (sessionKey()) {
-        const session = activeCodexSessions.get(sessionKey() || '');
-        if (session?.status === 'aborted') {
-          break;
-        }
+
+      // Wait for the child to release its thread and give a transient
+      // connection failure time to clear. Keep the original run cancelable.
+      await delay(STREAM_RESUME_DELAY_MS, undefined, { signal: abortController.signal }).catch(() => {});
+      if (abortController.signal.aborted
+        || !await hasInterruptedCodexTurn(capturedSessionId, startedAt, promptWithImageFallback)
+        || abortController.signal.aborted) {
+        break;
       }
 
-      // Progress events used to be dropped, so a long shell command or a
-      // growing plan showed nothing until it finished. They are forwarded now;
-      // every item carries a stable id, so the client replaces the row it
-      // already has rather than stacking a new one per tick. Text items are
-      // still skipped mid-flight because assistant prose arrives through the
-      // separate streaming path.
-      if (
-        (event.type === 'item.started' || event.type === 'item.updated')
-        && !PROGRESSIVE_CODEX_ITEM_TYPES.has(event.item?.type)
-      ) {
-        continue;
-      }
-
-      const transformed = transformCodexEvent(event);
-
-      // Normalize the transformed event into NormalizedMessage(s) via adapter
-      const normalizedMsgs = context.normalizeMessage(transformed, capturedSessionId || sessionId || null);
-      for (const msg of normalizedMsgs) {
-        if (msg.kind === 'error' && (event.type === 'turn.failed' || event.type === 'error')) errorSurfaced = true;
-        sendMessage(ws, msg);
-      }
-
-      if ((event.type === 'turn.failed' || event.type === 'error') && !terminalFailure) {
-        terminalFailure = event.type === 'turn.failed' ? event.error : new Error(event.message);
-      }
-
-      // Extract and send token usage if available (normalized to match Claude format)
-      if (event.type === 'turn.completed') {
-        const tokenBudget = extractCodexTokenBudget(event);
-        if (tokenBudget) {
-          sendMessage(ws, createNormalizedMessage({ kind: 'status', text: 'token_budget', tokenBudget, sessionId: capturedSessionId || sessionId || null, provider: 'codex' }));
-        }
-      }
+      thread = codex.resumeThread(capturedSessionId, threadOptions);
+      registerSession(sessionKey());
+      sawAssistantMessage = false;
+      sendMessage(ws, createNormalizedMessage({
+        kind: 'status', text: 'Resuming Codex',
+        sessionId: capturedSessionId, provider: 'codex',
+      }));
     }
 
     // Send the terminal completion event — skipped for aborted runs, whose
@@ -500,8 +551,9 @@ async function queryCodex(
     const runSession = activeCodexSessions.get(sessionKey() || '');
     const runAborted = runSession?.status === 'aborted' || abortController.signal.aborted;
     if (!runAborted) {
-      if (terminalFailure) {
-        reportFailure('CODEX_TURN_FAILED');
+      if (terminalFailure || streamError) {
+        reportFailure(terminalFailure ? 'CODEX_TURN_FAILED' : 'CODEX_STREAM_ERROR', streamError);
+        terminalFailure ??= streamError ?? null;
       } else if (!sawTurnCompleted || !sawAssistantMessage) {
         const code = sawTurnCompleted ? 'CODEX_EMPTY_RESPONSE' : 'CODEX_INCOMPLETE_STREAM';
         terminalFailure = new Error(code);

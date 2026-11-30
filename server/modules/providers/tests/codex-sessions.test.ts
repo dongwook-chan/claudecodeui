@@ -6,7 +6,7 @@ import test from 'node:test';
 
 import { closeConnection, initializeDatabase, sessionsDb } from '@/modules/database/index.js';
 import { CodexSessionSynchronizer } from '@/modules/providers/list/codex/codex-session-synchronizer.provider.js';
-import { CodexSessionsProvider, parseCodexExecScript, readCodexMemoryCitations } from '@/modules/providers/list/codex/codex-sessions.provider.js';
+import { CODEX_STREAM_RESUME_PROMPT, CodexSessionsProvider, parseCodexExecScript, readCodexMemoryCitations } from '@/modules/providers/list/codex/codex-sessions.provider.js';
 
 const patchHomeDir = (nextHomeDir: string) => {
   const original = os.homedir;
@@ -609,4 +609,41 @@ test('Codex history restores user prompts from typed item_completed rows', { con
     restoreHomeDir();
     await rm(tempRoot, { recursive: true, force: true });
   }
+});
+
+
+test('Codex history identifies automatic stream continuations in both rollout formats', async () => {
+  await withIsolatedDatabase(async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'codex-resume-history-'));
+    try {
+      const sessionId = 'codex-resumed-stream';
+      const rollout = path.join(root, 'rollout-' + sessionId + '.jsonl');
+      const event = (payload: object) => ({ type: 'event_msg', payload });
+      const rows = [
+        { type: 'session_meta', payload: { id: sessionId, cwd: root } },
+        event({ type: 'task_started', turn_id: 'original' }),
+        event({ type: 'user_message', message: 'Finish my task' }),
+        event({ type: 'task_started', turn_id: 'legacy-continuation' }),
+        event({ type: 'user_message', message: CODEX_STREAM_RESUME_PROMPT }),
+        event({ type: 'task_started', turn_id: 'typed-continuation' }),
+        event({ type: 'item_completed', turn_id: 'typed-continuation', item: {
+          type: 'UserMessage', content: [{ type: 'text', text: CODEX_STREAM_RESUME_PROMPT }],
+        } }),
+        { type: 'response_item', payload: {
+          type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Finished.' }],
+        } },
+      ];
+      await writeFile(rollout, rows.map((row) => JSON.stringify(row)).join('\n') + '\n');
+      sessionsDb.createSession(sessionId, 'codex', root, undefined, undefined, undefined, rollout);
+
+      const history = await new CodexSessionsProvider().fetchHistory(sessionId);
+      assert.deepEqual(history.messages.filter((message) => message.role === 'user').map((message) => message.content),
+        ['Finish my task']);
+      assert.deepEqual(history.messages.filter((message) => message.kind === 'task_notification').map((message) => message.summary),
+        Array(2).fill('Codex resumed after a connection interruption'));
+      assert.ok(history.messages.some((message) => message.role === 'assistant' && message.content === 'Finished.'));
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });
