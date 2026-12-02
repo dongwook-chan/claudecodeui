@@ -159,14 +159,20 @@ for (const mode of ['exit-zero', 'exit-error', 'signal'] as const) {
   });
 }
 
-
-for (const mode of ['resume', 'partial-resume', 'second-disconnect', 'already-complete', 'wrong-prompt', 'structured-auth-error', 'stop'] as const) {
+const recoveryModes = ['resume', 'injected-context', 'legacy-user-input', 'partial-resume'];
+const terminalErrorModes = ['structured-auth-error', 'structured-quota-error', 'structured-error'];
+for (const mode of [
+  ...recoveryModes, 'second-disconnect',
+  'already-complete', 'completed-event', 'rollout-aborted', 'wrong-prompt', 'wire-only',
+  'new-user-input', 'new-turn-same-prompt', ...terminalErrorModes, 'auth-stderr', 'stop',
+]) {
   test(`Codex SDK interrupted turn: ${mode}`, async (t) => {
     const root = await mkdtemp(path.join(os.tmpdir(), 'codex-resume-fixture-'));
     try {
       const executable = path.join(root, 'codex-fixture');
       const launches = path.join(root, 'launches.jsonl');
       const nativeId = '01a22b8b-7f14-7d52-9ef7-871f2a902606';
+      const recovered = recoveryModes.includes(mode);
       const priorHome = process.env.CODEX_HOME;
       process.env.CODEX_HOME = root;
       t.after(() => {
@@ -177,6 +183,7 @@ for (const mode of ['resume', 'partial-resume', 'second-disconnect', 'already-co
 const fs = require('node:fs');
 const path = require('node:path');
 const mode = ${JSON.stringify(mode)};
+const canRecover = ${JSON.stringify(recovered)};
 const id = ${JSON.stringify(nativeId)};
 const root = ${JSON.stringify(root)};
 const args = process.argv.slice(2);
@@ -195,26 +202,65 @@ process.stdin.on('end', () => {
   );
   const send = (type, payload = {}) => console.log(JSON.stringify({ type, ...payload }));
   const turn_id = resumed ? 'resume-id' : 'first-id';
+  const wireUser = (text, kind) => write('response_item', { type: 'message', role: 'user',
+    content: [{ type: 'input_text', text }],
+    internal_chat_message_metadata_passthrough: { turn_id, content_item_kinds: [kind] } });
+  const userItem = (text, id = turn_id) => write('event_msg', { type: 'item_completed', turn_id: id,
+    item: { type: 'UserMessage', content: [{ type: 'text', text, text_elements: [] }] } });
+  const injectContext = () => {
+    wireUser('# AGENTS.md instructions for /fixture\n\n<INSTRUCTIONS>Fixture guidance.</INSTRUCTIONS>',
+      'agents_md.instructions');
+    write('world_state', { full: true, state: {} });
+  };
   if (!resumed) write('session_meta', { id });
   write('event_msg', { type: 'task_started', turn_id });
-  write('response_item', { type: 'message', role: 'user',
-    content: [{ type: 'input_text', text: mode === 'wrong-prompt' ? 'A different request' : prompt }] });
-  write('event_msg', { type: 'item_completed', turn_id,
-    item: { type: 'UserMessage', content: [{ type: 'text', text: prompt }] } });
+  if (mode === 'injected-context' && !resumed) injectContext();
+  write('turn_context', { turn_id });
+  const actualPrompt = mode === 'wrong-prompt' ? 'A different request' : prompt;
+  wireUser(actualPrompt, mode === 'wire-only' ? 'agents_md.instructions' : 'user.text');
+  if (mode === 'legacy-user-input') {
+    write('event_msg', { type: 'user_message', message: actualPrompt });
+  } else if (mode !== 'wire-only') {
+    userItem(actualPrompt);
+  }
   send('thread.started', { thread_id: id });
   send('turn.started');
+  if (mode === 'injected-context' && !resumed) {
+    write('response_item', { type: 'message', role: 'assistant', phase: 'commentary',
+      content: [{ type: 'output_text', text: 'Working on it' }] });
+    injectContext();
+    send('item.completed', { item: { id: 'step', type: 'command_execution', command: 'fixture-only',
+      aggregated_output: 'existing state', status: 'completed', exit_code: 0 } });
+    injectContext();
+  }
+  if (mode === 'new-user-input') {
+    userItem('A new user request');
+    injectContext();
+  }
+  if (mode === 'new-turn-same-prompt') {
+    write('event_msg', { type: 'task_started', turn_id: 'later-id' });
+    wireUser(prompt, 'user.text');
+    userItem(prompt, 'later-id');
+  }
   if (mode === 'already-complete') {
     write('response_item', { type: 'message', role: 'assistant', phase: 'final_answer',
       content: [{ type: 'output_text', text: 'Already done' }] });
   }
+  if (mode === 'completed-event') write('event_msg', { type: 'task_complete', turn_id });
+  if (mode === 'rollout-aborted') write('event_msg', { type: 'turn_aborted', turn_id });
   if (mode === 'structured-auth-error') {
     send('turn.failed', { error: { message: 'Unauthorized' } });
   }
+  if (mode === 'structured-quota-error') {
+    send('turn.failed', { error: { message: 'Usage limit reached', code: 'usage_limit_reached' } });
+  }
+  if (mode === 'structured-error') send('error', { message: 'Connection closed' });
+  if (mode === 'auth-stderr') console.error('HTTP 401 Unauthorized');
   if (mode === 'partial-resume') {
     send('item.completed', { item: { id: 'step', type: 'command_execution',
       command: 'fixture-only', aggregated_output: 'existing state', status: 'completed', exit_code: 0 } });
   }
-  if (resumed && (mode === 'resume' || mode === 'partial-resume')) {
+  if (resumed && canRecover) {
     send('item.completed', { item: { id: 'reply', type: 'agent_message', text: 'Recovered reply' } });
     send('turn.completed', { usage: { input_tokens: 1, output_tokens: 1, cached_input_tokens: 0 } });
   } else {
@@ -231,7 +277,6 @@ process.stdin.on('end', () => {
       });
       const attempts = (await readFile(launches, 'utf8')).trim().split('\n')
         .map((line) => JSON.parse(line) as { args: string[]; prompt: string });
-      const recovered = mode === 'resume' || mode === 'partial-resume';
       const attemptedResume = recovered || mode === 'second-disconnect';
       assert.equal(attempts.length, attemptedResume ? 2 : 1);
       assert.equal(attempts[0].prompt, 'PRIVATE USER PROMPT');
@@ -256,6 +301,8 @@ process.stdin.on('end', () => {
       } else if (mode !== 'stop') {
         assert.equal(completion[0].exitCode, 1);
         assert.equal(result.failures[0].diagnostics.exitCode, 1);
+        assert.equal(result.failures[0].code, terminalErrorModes.includes(mode)
+          ? 'CODEX_TURN_FAILED' : 'CODEX_STREAM_ERROR');
       }
     } finally {
       await rm(root, { recursive: true, force: true });

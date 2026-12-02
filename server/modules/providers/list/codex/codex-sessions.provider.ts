@@ -1099,7 +1099,7 @@ async function findFileWithSuffix(directory: string, suffix: string, depth: numb
 
 /**
  * The Codex runtime checks the physical rollout before continuing a lost stream.
- * Require the current turn's exact stored prompt and no saved completion.
+ * Require the launch's actual user input and an unfinished, unsuperseded turn.
  */
 export async function hasInterruptedCodexTurn(
   threadId: string,
@@ -1109,6 +1109,8 @@ export async function hasInterruptedCodexTurn(
   try {
     const indexed = sessionsDb.getSessionByProviderSessionId(threadId);
     const date = new Date(startedAt);
+    const prompt = expectedPrompt.trim();
+    if (!prompt || !Number.isFinite(date.getTime())) return false;
     // First turns can fail before the CloudCLI session watcher indexes them.
     const home = process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
     const day = startedAt.slice(0, 10).split('-');
@@ -1119,9 +1121,8 @@ export async function hasInterruptedCodexTurn(
       || await findFileWithSuffix(path.join(home, 'sessions', ...localDay), `-${threadId}.jsonl`, 0);
     if (!rollout) return false;
 
-    let currentTurn = false;
+    let sawStartedTurn = false;
     let promptMatches = false;
-    let finished = false;
     const file = await fsp.open(rollout, 'r');
     try {
       for await (const line of file.readLines()) {
@@ -1130,27 +1131,34 @@ export async function hasInterruptedCodexTurn(
         const payload = readObjectRecord(entry?.payload);
         if (!payload) continue;
         if (entry?.type === 'event_msg' && payload.type === 'task_started') {
-          currentTurn = typeof entry.timestamp === 'string' && Date.parse(entry.timestamp) >= date.getTime();
-          promptMatches = false;
-          finished = false;
+          // A subsequent native turn supersedes this launch even if it repeats the input.
+          if (sawStartedTurn) return false;
+          sawStartedTurn = typeof entry.timestamp === 'string' && Date.parse(entry.timestamp) >= date.getTime();
+          continue;
         }
-        if (!currentTurn) continue;
+        if (!sawStartedTurn) continue;
         if (entry?.type === 'event_msg') {
-          if (payload.type === 'user_message') {
-            promptMatches = typeof payload.message === 'string' && payload.message.trim() === expectedPrompt.trim();
+          if (['task_complete', 'turn_aborted', 'thread_rolled_back'].includes(String(payload.type))) return false;
+
+          // Like history, use Codex's typed input event and its legacy equivalent.
+          // Wire messages with role=user also include injected AGENTS.md and other context.
+          const item = payload.type === 'item_completed' ? readObjectRecord(payload.item) : null;
+          if (item?.type === 'UserMessage') {
+            if (extractCodexTextContent(item.content).trim() !== prompt) return false;
+            promptMatches = true;
+          } else if (payload.type === 'user_message' && (!payload.kind || payload.kind === 'plain')) {
+            if (typeof payload.message !== 'string' || payload.message.trim() !== prompt) return false;
+            promptMatches = true;
           }
-          if (['task_complete', 'turn_aborted', 'thread_rolled_back'].includes(String(payload.type))) finished = true;
-        } else if (entry?.type === 'response_item' && payload.type === 'message') {
-          if (payload.role === 'user') {
-            promptMatches = extractCodexTextContent(payload.content).trim() === expectedPrompt.trim();
-          }
-          if (payload.role === 'assistant' && payload.phase === 'final_answer') finished = true;
+        } else if (entry?.type === 'response_item' && payload.type === 'message'
+          && payload.role === 'assistant' && payload.phase === 'final_answer') {
+          return false;
         }
       }
     } finally {
       await file.close();
     }
-    return currentTurn && promptMatches && !finished;
+    return promptMatches;
   } catch {
     // An unreadable or unfamiliar rollout cannot establish a safe resume point.
     return false;
