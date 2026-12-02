@@ -2114,7 +2114,7 @@ export class CodexSessionsProvider implements IProviderSessions {
     const fork = await codexAppServer.forkThread({
       threadId: supersededThreadId,
       lastTurnId: keepThroughId,
-      cwd: session.project_path ?? '',
+      cwd: session.provider_project_path ?? session.project_path ?? '',
     });
 
     sessionsDb.markProviderSessionSuperseded({

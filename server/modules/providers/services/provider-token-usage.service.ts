@@ -520,14 +520,15 @@ export function createProviderTokenUsageService(
 
       let sessionFilePath = session.jsonl_path;
       if (!sessionFilePath) {
-        if (!session.project_path) {
+        const projectPath = session.provider_project_path ?? session.project_path;
+        if (!projectPath) {
           throw new AppError(`Session file for "${sessionId}" was not found.`, {
             code: 'SESSION_FILE_NOT_FOUND',
             statusCode: 404,
           });
         }
 
-        const encodedProjectPath = session.project_path.replace(/[^a-zA-Z0-9-]/g, '-');
+        const encodedProjectPath = projectPath.replace(/[^a-zA-Z0-9-]/g, '-');
         const projectDirectory = path.join(
           dependencies.getHomeDirectory(),
           '.claude',

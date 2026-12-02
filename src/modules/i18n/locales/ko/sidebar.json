@@ -30,6 +30,7 @@
     "subtitle": "AI 코딩 어시스턴트 UI"
   },
   "sessions": {
+    "dragToProject": "다른 프로젝트로 드래그하세요. 분기된 세션은 트리 전체가 이동합니다.",
     "title": "세션",
     "newSession": "새 세션",
     "deleteSession": "세션 삭제",
@@ -107,6 +108,7 @@
     "daysAgo": "{{count}}일 전"
   },
   "messages": {
+    "moveSessionError": "세션을 옮기지 못했습니다. 다시 시도해 주세요.",
     "deleteConfirm": "정말 삭제하시겠습니까?",
     "renameSuccess": "이름이 변경되었습니다",
     "deleteSuccess": "삭제되었습니다",
