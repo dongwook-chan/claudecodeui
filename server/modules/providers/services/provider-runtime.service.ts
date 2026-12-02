@@ -1,8 +1,8 @@
-import { errorMessage } from '@/shared/utils.js';
+import { errorMessage } from '@/shared/index.js';
 import { providerRegistry } from '@/modules/providers/provider.registry.js';
 import { providerModelsService } from '@/modules/providers/services/provider-models.service.js';
 import { sessionsService } from '@/modules/providers/services/sessions.service.js';
-import type { IProvider } from '@/shared/interfaces.js';
+import type { IProvider } from '@/shared/index.js';
 import type {
   AnyRecord,
   LLMProvider,
@@ -13,7 +13,7 @@ import type {
   SideQuestionOutcome,
   SideQuestionRequest,
   SideQuestionSink,
-} from '@/shared/types.js';
+} from '@/shared/index.js';
 
 type ProviderRuntimeServiceDependencies = {
   listProviders(): IProvider[];
@@ -142,7 +142,8 @@ export function createProviderRuntimeService(
         };
 
         if (provider.runtime.askSideQuestion) {
-          return await provider.runtime.askSideQuestion(request, sink, context);
+          const model = await dependencies.resolveResumeModel(providerName, request.appSessionId, request.model);
+          return await provider.runtime.askSideQuestion({ ...request, model: model ?? request.model }, sink, context);
         }
 
         // No runtime support: name it and stop, instead of guessing at an answer.

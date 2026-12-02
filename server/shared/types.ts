@@ -118,6 +118,13 @@ export type ProviderModelsDefinition = {
   OPTIONS: ProviderModelOption[];
   DEFAULT: string;
   /**
+   * Obsolete catalog IDs mapped directly to the latest selectable model of the
+   * same family. Providers filters these IDs out of OPTIONS; chat uses the map
+   * to reconcile saved defaults and session/project selections after discovery.
+   * Rows remain in storage and unrelated families and namespaces stay separate.
+   */
+  SUPERSEDED_MODELS?: Record<string, string>;
+  /**
    * Reasoning-effort levels a custom entry of this catalog may declare, weakest
    * first; empty for providers without effort support. The Providers service
    * sets it on merged catalogs from the capability matrix, so the model

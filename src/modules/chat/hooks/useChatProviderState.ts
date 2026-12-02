@@ -61,6 +61,12 @@ const SESSION_SAVE_WAIT_MS = 10_000;
 /** localStorage key holding the user's default model for one provider. */
 const providerModelStorageKey = (provider: LLMProvider): string => `${provider}-model`;
 
+/** Catalog replacements preserve the family of defaults and stale session replies. */
+const selectableCatalogModel = (model: string, catalog?: ProviderModelsDefinition): string => {
+  const replacement = catalog?.SUPERSEDED_MODELS?.[model];
+  return typeof replacement === 'string' ? replacement : model;
+};
+
 type ProviderCapabilities = {
   provider: LLMProvider;
   permissionModes: string[];
@@ -322,7 +328,9 @@ export function useChatProviderState({
     current: string,
     def: ProviderModelsDefinition,
   ): string => {
-    const stored = localStorage.getItem(storageKey);
+    const saved = localStorage.getItem(storageKey);
+    const stored = saved ? selectableCatalogModel(saved, def) : null;
+    current = selectableCatalogModel(current, def);
     if (stored && def.OPTIONS.some((o) => o.value === stored)) {
       return stored;
     }
@@ -492,7 +500,10 @@ export function useChatProviderState({
     && sessionSelection.provider === provider
     ? sessionSelection
     : null;
-  const sessionModel = activeSessionSelection?.model ?? null;
+  const savedSessionModel = activeSessionSelection?.model;
+  const sessionModel = savedSessionModel
+    ? selectableCatalogModel(savedSessionModel, providerModelCatalog[provider])
+    : null;
 
   const selectedProjectPath = selectedProject?.fullPath?.trim() || null;
   // The session this new chat just created, until navigation selects it.
@@ -607,9 +618,13 @@ export function useChatProviderState({
   // Only a model the catalog lists is offered, so a deleted custom model is
   // never recorded on a new session. The effort belongs to that model, so it
   // goes when the model does (not listed, or replaced by the user's pick).
-  const projectModel = activeProjectSelection?.model
-    && providerModelCatalog[provider]?.OPTIONS.some((option) => option.value === activeProjectSelection.model)
-    ? activeProjectSelection.model
+  const savedProjectModel = activeProjectSelection?.model;
+  const latestProjectModel = savedProjectModel
+    ? selectableCatalogModel(savedProjectModel, providerModelCatalog[provider])
+    : null;
+  const projectModel = latestProjectModel
+    && providerModelCatalog[provider]?.OPTIONS.some((option) => option.value === latestProjectModel)
+    ? latestProjectModel
     : null;
   const projectEffort = projectModel ? activeProjectSelection?.effort ?? null : null;
 
@@ -762,6 +777,7 @@ export function useChatProviderState({
    * session so reopening it later restores this model.
    */
   const selectProviderModel = useCallback(async (targetProvider: LLMProvider, model: string) => {
+    model = selectableCatalogModel(model, providerModelCatalog[targetProvider]);
     setStoredProviderModel(targetProvider, model);
     // Also when a new chat already has its id but no selected session yet,
     // while the project selection still shows.
@@ -800,7 +816,7 @@ export function useChatProviderState({
         }));
     }
     return { scope: 'session' as const, model: storedModel };
-  }, [clearProjectSelectionField, isComposerTarget, resolvePickTarget, setStoredProviderModel, trackSessionSave]);
+  }, [clearProjectSelectionField, isComposerTarget, providerModelCatalog, resolvePickTarget, setStoredProviderModel, trackSessionSave]);
 
   /**
    * Applies an effort choice optimistically and persists it for the open
