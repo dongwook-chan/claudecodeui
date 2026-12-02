@@ -2,14 +2,16 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { createProviderModelsService } from '@/modules/providers/services/provider-models.service.js';
+import { createProviderRuntimeService } from '@/modules/providers/services/provider-runtime.service.js';
+import type { IProvider } from '@/shared/index.js';
 import type {
   CustomProviderModelInput,
   CustomProviderModelRecord,
   LLMProvider,
   ProviderCurrentActiveModel,
   ProviderModelsDefinition,
-} from '@/shared/types.js';
-import { AppError, buildDefaultProviderCurrentActiveModel } from '@/shared/utils.js';
+} from '@/shared/index.js';
+import { AppError, buildDefaultProviderCurrentActiveModel } from '@/shared/index.js';
 
 const createModels = (value: string): ProviderModelsDefinition => ({
   OPTIONS: [{ value, label: value }],
@@ -135,6 +137,7 @@ const createTestService = (options: {
   // Returning undefined models an adapter that found nothing for the session.
   activeModel?: (provider: LLMProvider, sessionId?: string) => string | undefined;
   onCatalogRead?: (provider: LLMProvider) => void;
+  models?: ProviderModelsDefinition;
 } = {}) => {
   const catalog = options.catalog ?? createCatalogStore();
   const sessions = options.sessions ?? createSessionStore();
@@ -147,7 +150,7 @@ const createTestService = (options: {
       models: {
         getSupportedModels: async () => {
           options.onCatalogRead?.(provider);
-          return createModels(`${provider}-default`);
+          return options.models ?? createModels(`${provider}-default`);
         },
         getCurrentActiveModel: async (sessionId): Promise<ProviderCurrentActiveModel> => {
           const model = options.activeModel?.(provider, sessionId);
@@ -757,4 +760,140 @@ test('resolveResumeModel never consults provider-global state', async () => {
 
   assert.equal(model, 'gpt-5.5');
   assert.equal(providerLookups, 0);
+});
+
+const versionedModels = (ids: string[], defaultId = ids[0]): ProviderModelsDefinition => ({
+  OPTIONS: ids.map((value) => ({ value, label: value })),
+  DEFAULT: defaultId,
+});
+
+test('each GPT family keeps only its newest numeric version and upgrades an obsolete default', async () => {
+  const models = versionedModels([
+    'gpt-6.2-sol', 'gpt-6.1-sol', 'gpt-6-sol', 'gpt-5.6-sol',
+    'gpt-6.1-terra', 'gpt-5.6-terra', 'gpt-6-astra', 'gpt-6-luna',
+    'gpt-5.5', 'gpt-5.4', 'gpt-5.4-mini',
+  ], 'gpt-5.6-sol');
+  models.OPTIONS[0].effort = { default: 'low', values: [{ value: 'low' }, { value: 'high' }] };
+  const snapshot = structuredClone(models);
+  const { service } = createTestService({ models });
+  const result = await service.getProviderModels('codex');
+
+  assert.deepEqual(result.OPTIONS.map((option) => option.value), [
+    'gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6-astra', 'gpt-6-luna', 'gpt-5.5', 'gpt-5.4-mini',
+  ]);
+  assert.equal(result.DEFAULT, 'gpt-6.2-sol');
+  assert.equal(result.SUPERSEDED_MODELS?.['gpt-6.1-sol'], 'gpt-6.2-sol');
+  assert.equal(result.SUPERSEDED_MODELS?.['gpt-5.6-sol'], 'gpt-6.2-sol');
+  assert.deepEqual(result.OPTIONS[0].effort, snapshot.OPTIONS[0].effort);
+  assert.deepEqual(models, snapshot, 'curated definitions stay immutable');
+});
+
+test('numeric ordering handles multi-digit versions, major releases and equal versions', async () => {
+  const { service } = createTestService({ models: versionedModels([
+    'gpt-6.2-sol', 'gpt-6.10-sol', 'gpt-6.9-sol',
+    'gpt-6.10-terra', 'gpt-7-terra', 'gpt-6-astra', 'gpt-6.0-astra',
+  ]) });
+  const result = await service.getProviderModels('codex');
+  assert.deepEqual(result.OPTIONS.map((option) => option.value), [
+    'gpt-6.10-sol', 'gpt-7-terra', 'gpt-6-astra', 'gpt-6.0-astra',
+  ]);
+  assert.equal(result.DEFAULT, 'gpt-6.10-sol');
+});
+
+test('namespaces, previews, snapshots, aliases and unrecognized IDs stay independent', async () => {
+  const ids = [
+    'openai/gpt-6.1-sol', 'openai/gpt-6.2-sol', 'gateway/gpt-6.1-sol',
+    'gpt-6.1-sol-preview', 'gpt-6.2-sol', 'gpt-6.1-sol-2026-01-01',
+    'claude-sonnet-4-5-20250929', 'claude-sonnet-4-6', 'sonnet', 'auto',
+    'gpt-oss-120b-medium', 'custom-2', 'custom-3',
+  ];
+  const { service } = createTestService({ models: versionedModels(ids) });
+  const result = await service.getProviderModels('opencode');
+  assert.deepEqual(result.OPTIONS.map((option) => option.value), ids.filter((id) => id !== 'openai/gpt-6.1-sol'));
+});
+
+test('Gemini and Claude upgrades retain latest reasoning variants without keeping old releases', async () => {
+  const { service } = createTestService({ models: versionedModels([
+    'gemini-3.7-flash-high', 'gemini-3.8-flash-medium', 'gemini-3.8-flash-high',
+    'gemini-3.7-flash-low', 'gemini-3.1-pro-high',
+    'claude-opus-4-5-thinking', 'claude-opus-4-6', 'claude-opus-4-6-thinking',
+    'claude-sonnet-4-5', 'claude-sonnet-4-6', 'claude-haiku-4-5',
+  ]) });
+  const result = await service.getProviderModels('antigravity');
+  assert.deepEqual(result.OPTIONS.map((option) => option.value), [
+    'gemini-3.8-flash-medium', 'gemini-3.8-flash-high', 'gemini-3.1-pro-high',
+    'claude-opus-4-6', 'claude-opus-4-6-thinking', 'claude-sonnet-4-6', 'claude-haiku-4-5',
+  ]);
+  assert.equal(result.SUPERSEDED_MODELS?.['gemini-3.7-flash-high'], 'gemini-3.8-flash-high');
+  assert.equal(result.SUPERSEDED_MODELS?.['gemini-3.7-flash-low'], 'gemini-3.8-flash-medium');
+  assert.equal(result.SUPERSEDED_MODELS?.['claude-opus-4-5-thinking'], 'claude-opus-4-6-thinking');
+});
+
+test('custom additions, updates and deletions recompute available families without deleting stored rows', async () => {
+  const { service, catalog } = createTestService({ models: versionedModels(['gpt-6.1-sol']) });
+  const old = await service.createCustomModel('codex', { id: 'gpt-6-sol', model: 'Legacy Sol' });
+  assert.equal(old.models.OPTIONS.some((option) => option.value === 'gpt-6-sol'), false);
+  const latest = await service.createCustomModel('codex', { id: 'gpt-6.2-sol', model: 'New Sol' });
+  assert.deepEqual(latest.models.OPTIONS.map((option) => option.value), ['gpt-6.2-sol']);
+  assert.equal(latest.models.DEFAULT, 'gpt-6.2-sol');
+  assert.equal(catalog.listCustomProviderModels('codex').length, 2);
+
+  const customOnly = await service.setCustomModelsOnly('codex', true);
+  assert.deepEqual(customOnly.OPTIONS.map((option) => option.value), ['gpt-6.2-sol']);
+  assert.equal(customOnly.DEFAULT, 'gpt-6.2-sol');
+  const updated = await service.updateCustomModel('codex', latest.model.recordId!, { id: 'gpt-6.3-sol', model: 'Newer Sol' });
+  assert.equal(updated.models.DEFAULT, 'gpt-6.3-sol');
+  const removed = await service.deleteCustomModel('codex', latest.model.recordId!);
+  assert.deepEqual(removed.models.OPTIONS.map((option) => option.value), ['gpt-6-sol']);
+  assert.equal(removed.models.SUPERSEDED_MODELS, undefined);
+  assert.equal(removed.models.DEFAULT, 'gpt-6-sol', 'custom-only scope honors gateway availability');
+  assert.equal((await service.setCustomModelsOnly('codex', false)).DEFAULT, 'gpt-6.1-sol');
+});
+
+test('saved session, provider state and explicit selections upgrade even if the old ID is no longer listed', async () => {
+  const sessions = createSessionStore({ saved: 'gpt-6.1-sol' }, { saved: 'high' });
+  const models = versionedModels(['gpt-6.2-astra', 'gpt-6.2-sol']);
+  const { service } = createTestService({ sessions, models, activeModel: () => 'gpt-6-sol' });
+  assert.equal((await service.resolveSessionModel('codex', { sessionId: 'saved' })).model, 'gpt-6.2-sol');
+  assert.equal((await service.resolveSessionModel('codex', { sessionId: 'external' })).model, 'gpt-6.2-sol');
+  assert.equal((await service.resolveSessionModel('codex', { requestedModel: 'gpt-5.6-sol' })).model, 'gpt-6.2-sol');
+  assert.equal(await service.resolveResumeModel('codex', 'saved', 'gpt-6.2-astra'), 'gpt-6.2-sol');
+  assert.equal(await service.resolveResumeModel('codex', undefined, 'gpt-6.1-sol'), 'gpt-6.2-sol');
+  assert.equal(await service.resolveResumeModel('codex', undefined, 'unknown-custom'), 'unknown-custom');
+  assert.equal(await service.resolveResumeModel('codex', undefined), undefined);
+  assert.equal(sessions.getSessionById('saved')?.model, 'gpt-6.1-sol', 'historical rows are not rewritten on read');
+});
+
+test('normal runtime entry points resolve stale models for new turns, resumes and side questions', async () => {
+  const models = versionedModels(['gpt-6.1-sol', 'gpt-6.2-sol']);
+  const { service } = createTestService({ models, sessions: createSessionStore({ saved: 'gpt-6.1-sol' }) });
+  const calls: string[] = [];
+  const provider = {
+    id: 'codex',
+    runtime: {
+      abort() { return false; },
+      async run(_command, options, _writer, context) {
+        calls.push((await context.resolveResumeModel(options.sessionId, options.model))!);
+      },
+      async askSideQuestion(request) {
+        calls.push(request.model!);
+        return { status: 'done', answer: 'ok' };
+      },
+    },
+  } satisfies Partial<IProvider>;
+  const runtime = createProviderRuntimeService({
+    resolveProvider: () => provider as unknown as IProvider,
+    resolveResumeModel: service.resolveResumeModel,
+  });
+  await runtime.run('codex', 'new', { model: 'gpt-6.1-sol' }, { send() {} });
+  await runtime.getRunner('codex')('resume', { sessionId: 'saved' }, { send() {} });
+  await runtime.askSideQuestion('codex', {
+    appSessionId: 'saved', providerSessionId: 'native-saved', model: 'gpt-6.1-sol',
+    projectPath: '/repo', question: 'why?', signal: new AbortController().signal,
+  }, { delta() {} });
+  assert.deepEqual(calls, ['gpt-6.2-sol', 'gpt-6.2-sol', 'gpt-6.2-sol']);
+
+  models.OPTIONS.push({ value: 'gpt-6.3-sol', label: 'Sol 6.3' });
+  await runtime.run('codex', 'next release', { sessionId: 'saved' }, { send() {} });
+  assert.equal(calls.at(-1), 'gpt-6.3-sol', 'discovery changes apply to the next execution without a restart');
 });

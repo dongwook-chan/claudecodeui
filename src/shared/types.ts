@@ -33,6 +33,8 @@ export type ProviderModelOption = {
 export type ProviderModelsDefinition = {
   OPTIONS: ProviderModelOption[];
   DEFAULT: string;
+  /** Old catalog IDs mapped to their latest selectable family member. */
+  SUPERSEDED_MODELS?: Record<string, string>;
   EFFORT_LEVELS?: string[];
   CUSTOM_MODELS_ONLY?: boolean;
 };
