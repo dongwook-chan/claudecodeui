@@ -297,7 +297,8 @@ export default function SidebarProjectSessions({
         </div>
       ) : (
         <>
-          <div className={cn(!hasForks && 'space-y-1')} data-testid="project-session-tree">
+          <div data-testid="project-session-tree">
+            {/* Put spacing inside each row so the fork rails reach the next row. */}
             {visibleRows.map(({ session, parentId, depth, hasChildren, isLastSibling, continuationDepths }) => (
               <div
                 key={session.id}
@@ -305,7 +306,7 @@ export default function SidebarProjectSessions({
                 data-parent-session-id={parentId ?? undefined}
                 data-fork-depth={depth}
                 data-fork-branch={hasChildren || undefined}
-                className="relative flex min-w-0 items-stretch"
+                className={cn('relative flex min-w-0 items-stretch', isCompact ? 'py-1' : 'py-0.5')}
                 style={depth > 0 ? { paddingLeft: `${Math.min(depth, MAX_FORK_INDENT_DEPTH) * FORK_INDENT_PX}px` } : undefined}
               >
                 {parentId && (
