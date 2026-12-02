@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { act, renderHook, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, test, vi } from 'vitest';
 
-import type { Project } from '@/shared/types';
+import type { Project, ServerEvent } from '@/shared/types';
 
 /**
  * Regression guard for the denormalized selection copy.
@@ -16,13 +16,15 @@ import type { Project } from '@/shared/types';
  */
 
 const projectsResponse = vi.fn();
+const projectSessionsResponse = vi.fn();
+const sessionDetailsResponse = vi.fn();
 
 vi.mock('@/shared/api', () => ({
   api: {
     projects: () => projectsResponse(),
     projectTaskmaster: () => Promise.resolve({ ok: false }),
-    sessionDetails: () => Promise.resolve({ ok: false }),
-    projectSessions: () => Promise.resolve({ ok: false }),
+    sessionDetails: () => sessionDetailsResponse(),
+    projectSessions: () => projectSessionsResponse(),
   },
 }));
 
@@ -44,24 +46,24 @@ const respondWith = (projects: Project[]) => {
   });
 };
 
-type ServerEventListener = (event: { kind: string }) => void;
+type ServerEventListener = (event: ServerEvent) => void;
 
 const listeners = new Set<ServerEventListener>();
 
-const emit = (event: { kind: string }) => {
+const emit = (event: ServerEvent) => {
   for (const listener of listeners) {
     listener(event);
   }
 };
 
-const renderProjectsState = async () => {
+const renderProjectsState = async (sessionId?: string) => {
   const { useProjectsState } = await import(
     '@/modules/project-workspace/hooks/useProjectsState'
   );
 
   return renderHook(() =>
     useProjectsState({
-      sessionId: undefined,
+      sessionId,
       navigate: vi.fn(),
       subscribe: (listener: ServerEventListener) => {
         listeners.add(listener);
@@ -76,6 +78,9 @@ const renderProjectsState = async () => {
 beforeEach(() => {
   localStorage.clear();
   projectsResponse.mockReset();
+  projectSessionsResponse.mockReset();
+  sessionDetailsResponse.mockReset();
+  sessionDetailsResponse.mockResolvedValue({ ok: false });
   listeners.clear();
 });
 
@@ -282,4 +287,53 @@ test('a superseded first load never renders the sidebar as empty', async () => {
     !renderedStates.some((state) => !state.isLoading && state.projectCount === 0),
     `the sidebar must never see a settled empty list while the load is still in flight: ${JSON.stringify(renderedStates)}`,
   );
+});
+
+test('moving an expanded fork family discards old pages and keeps an off-page conversation open', async () => {
+  const root = { id: 'root', summary: 'Root' };
+  const branch = { id: 'branch', summary: 'Branch', forkedFromSessionId: 'root' };
+  const unrelated = { id: 'unrelated', summary: 'Unrelated' };
+  const target = buildProject({ projectId: 'target', path: '/target' });
+  const source = buildProject({
+    sessions: [root],
+    sessionMeta: { hasMore: true, total: 3 },
+  });
+  respondWith([source, target]);
+  projectSessionsResponse.mockResolvedValueOnce({
+    ok: true,
+    json: async () => ({ sessions: [branch], sessionMeta: { hasMore: true, total: 3 } }),
+  });
+  const { result } = await renderProjectsState('branch');
+  await waitFor(() => assert.equal(result.current.projects.length, 2));
+  await act(async () => { await result.current.loadMoreProjectSessions(source.projectId); });
+  assert.equal(result.current.selectedSession?.id, branch.id);
+
+  let resolveOldPage: (response: unknown) => void = () => {};
+  projectSessionsResponse.mockReturnValueOnce(new Promise((resolve) => { resolveOldPage = resolve; }));
+  const oldPage = result.current.loadMoreProjectSessions(source.projectId);
+  respondWith([
+    { ...source, sessions: [unrelated], sessionMeta: { hasMore: false, total: 1 } },
+    { ...target, sessions: [root], sessionMeta: { hasMore: true, total: 2 } },
+  ]);
+
+  sessionDetailsResponse.mockResolvedValue({
+    ok: true,
+    json: async () => ({ data: { sessionId: branch.id, summary: branch.summary, provider: 'codex', project: target } }),
+  });
+  act(() => emit({
+    kind: 'sessions_moved',
+    sourceProjectId: source.projectId,
+    targetProjectId: target.projectId,
+    sessionIds: [root.id, branch.id],
+  }));
+  await waitFor(() => assert.equal(result.current.selectedProject?.projectId, target.projectId));
+  await act(async () => {
+    resolveOldPage({ ok: true, json: async () => ({ sessions: [branch], sessionMeta: { hasMore: true, total: 3 } }) });
+    await oldPage;
+  });
+
+  assert.equal(result.current.selectedSession?.id, branch.id);
+  assert.equal(result.current.selectedSession?.__projectId, target.projectId);
+  assert.deepEqual(result.current.projects[0].sessions?.map(({ id }) => id), [unrelated.id]);
+  assert.deepEqual(result.current.projects[1].sessions?.map(({ id }) => id), [root.id]);
 });

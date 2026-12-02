@@ -5,6 +5,7 @@ import type { ComponentProps } from 'react';
 import type { TFunction } from 'i18next';
 import { test, vi } from 'vitest';
 
+import SidebarProjectList from '@/modules/sidebar/SidebarProjectList';
 import SidebarProjectSessions from '@/modules/sidebar/SidebarProjectSessions';
 import SidebarRecentConversations from '@/modules/sidebar/SidebarRecentConversations';
 import type { SessionWithProvider } from '@/shared/types';
@@ -35,6 +36,65 @@ const props = (overrides: Partial<ComponentProps<typeof SidebarProjectSessions>>
   onDeleteSelectedSessions: noop, t, ...overrides,
 });
 const rowIds = (container: HTMLElement) => Array.from(container.querySelectorAll('[data-session-id]')).map((row) => row.getAttribute('data-session-id'));
+
+test('only a tree root or a standalone session can be dragged onto another project', async () => {
+  compact.value = false;
+  const source = { projectId: 'source', displayName: 'Source', fullPath: '/workspace/source' };
+  const target = { projectId: 'target', displayName: 'Target', fullPath: '/workspace/target' };
+  const onMoveSession = vi.fn(async () => {});
+  const { initialSessionsLoaded: _loaded, ...sessionProps } = props();
+  const { container } = render(
+    <SidebarProjectList
+      {...sessionProps}
+      projects={[source, target]}
+      filteredProjects={[source, target]}
+      selectedProject={null}
+      isLoading={false}
+      loadingProgress={null}
+      isProjectExpanded={(id) => id === source.projectId}
+      activeRename={null}
+      initialSessionsLoaded={new Set([source.projectId])}
+      deletingProjects={new Set()}
+      tasksEnabled={false}
+      mcpServerStatus={null}
+      getProjectSessions={(project) => project === source ? sessions : []}
+      loadingMoreProjects={new Set()}
+      isProjectStarred={() => false}
+      onToggleProject={noop}
+      onToggleStarProject={noop}
+      onStartEditingProject={noop}
+      onCancelEditingProject={noop}
+      onSaveProjectName={noop}
+      onDeleteProject={noop}
+      sessionSelection={null}
+      onMoveSession={onMoveSession}
+    />,
+  );
+  const row = (id: string) => container.querySelector<HTMLElement>('[data-session-id="' + id + '"]')!;
+  const sourceHeader = container.querySelector('[data-session-drop-project="source"]')!;
+  const targetHeader = container.querySelector('[data-session-drop-project="target"]')!;
+  const dataTransfer = { setData: vi.fn() };
+
+  assert.equal(row('root').draggable, true);
+  assert.equal(row('unrelated').draggable, true);
+  assert.equal(row('child').draggable, false);
+  assert.equal(row('leaf').draggable, false);
+  fireEvent.dragStart(row('child'), { dataTransfer });
+  fireEvent.drop(targetHeader, { dataTransfer });
+  assert.equal(onMoveSession.mock.calls.length, 0);
+
+  fireEvent.dragStart(row('root'), { dataTransfer });
+  assert.equal(fireEvent.dragOver(sourceHeader, { dataTransfer }), true);
+  fireEvent.drop(sourceHeader, { dataTransfer });
+  assert.equal(onMoveSession.mock.calls.length, 0);
+
+  fireEvent.dragStart(row('root'), { dataTransfer });
+  assert.equal(fireEvent.dragOver(targetHeader, { dataTransfer }), false);
+  assert.ok(targetHeader.querySelector('.ring-primary'));
+  await act(async () => { fireEvent.drop(targetHeader, { dataTransfer }); });
+  assert.deepEqual(onMoveSession.mock.calls, [['root', 'source', 'target']]);
+  assert.equal(targetHeader.querySelector('.ring-primary'), null);
+});
 
 test.each([false, true])('Projects nests forks and preserves row actions in compact=%s', (isCompact) => {
   compact.value = isCompact;

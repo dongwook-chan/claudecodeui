@@ -485,7 +485,7 @@ export default function SidebarContent({
                   {runningSessionsCount}
                 </span>
               </div>
-              <SidebarProjectList {...projectListProps} includeOffPagePins={false} />
+              <SidebarProjectList {...projectListProps} includeOffPagePins={false} onMoveSession={undefined} />
             </div>
           )
         ) : searchMode === 'archived' ? (
