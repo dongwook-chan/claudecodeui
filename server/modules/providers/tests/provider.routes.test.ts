@@ -8,7 +8,7 @@ import test from 'node:test';
 
 import express, { type NextFunction, type Request, type Response } from 'express';
 
-import { closeConnection, initializeDatabase, providerModelsDb, sessionsDb } from '@/modules/database/index.js';
+import { closeConnection, initializeDatabase, projectsDb, providerModelsDb, sessionsDb } from '@/modules/database/index.js';
 import providerRouter from '@/modules/providers/provider.routes.js';
 import { providerRegistry } from '@/modules/providers/provider.registry.js';
 import type { IProvider, BackgroundTaskSummary, ProviderModelsDefinition, ProviderSessionModel, WorkflowAgentActivity } from '@/shared/index.js';
@@ -167,6 +167,74 @@ test('discard-unsent removes only sessions without an accepted first send', asyn
     const retainedBody = await retained.json() as { data: { status: string } };
     assert.equal(retainedBody.data.status, 'accepted');
     assert.ok(sessionsDb.getSessionById('accepted-send'));
+  });
+});
+
+test('moving a session files the complete fork family and survives provider indexing', async () => {
+  await withProviderServer(async (baseUrl, workspacePath) => {
+    const source = projectsDb.createProjectPath(workspacePath).project!;
+    const target = projectsDb.createProjectPath(path.join(workspacePath, 'target')).project!;
+    const third = projectsDb.createProjectPath(path.join(workspacePath, 'third')).project!;
+    const transcript = path.join(workspacePath, 'root.jsonl');
+    const activity = '2025-05-02T11:12:00.000Z';
+    sessionsDb.createSession('root', 'codex', workspacePath, 'Root', activity, activity, transcript);
+    sessionsDb.createSession('unrelated', 'codex', workspacePath);
+    const createFork = (id: string, parentId: string) => sessionsDb.createForkedSession({
+      sessionId: id,
+      provider: 'codex',
+      projectPath: workspacePath,
+      customName: id,
+      providerSessionId: id + '-native',
+      jsonlPath: path.join(workspacePath, id + '.jsonl'),
+      forkedFromSessionId: parentId,
+      model: null,
+      effort: null,
+    });
+    createFork('child', 'root');
+    createFork('archived-sibling', 'root');
+    createFork('grandchild', 'archived-sibling');
+    sessionsDb.updateSessionIsArchived('archived-sibling', true);
+
+    const move = (id: string, from: unknown, to: unknown) => fetch(baseUrl + '/api/providers/sessions/' + id + '/move', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ sourceProjectId: from, targetProjectId: to }),
+    });
+    assert.equal((await move('child', source.project_id, [target.project_id])).status, 400);
+    assert.equal((await move('child', source.project_id, 'missing')).status, 404);
+    assert.equal((await move('child', third.project_id, target.project_id)).status, 409);
+    assert.equal(sessionsDb.getSessionById('child')?.project_path, workspacePath);
+
+    // The client may only have this child in its page. The server owns the
+    // membership decision and traverses the archived branch as well.
+    const response = await move('child', source.project_id, target.project_id);
+    assert.equal(response.status, 200);
+    const { data } = await response.json() as { data: { sessionIds: string[] } };
+    assert.deepEqual(data.sessionIds.sort(), ['archived-sibling', 'child', 'grandchild', 'root']);
+    assert.equal((await move('child', source.project_id, target.project_id)).status, 200);
+    assert.equal((await move('child', source.project_id, third.project_id)).status, 409);
+    for (const id of data.sessionIds) {
+      const row = sessionsDb.getSessionById(id);
+      assert.equal(row?.project_path, target.project_path);
+      assert.equal(row?.provider_project_path, workspacePath);
+    }
+    assert.equal(sessionsDb.getSessionById('archived-sibling')?.isArchived, 1);
+    assert.equal(sessionsDb.getSessionById('unrelated')?.project_path, workspacePath);
+    assert.equal(sessionsDb.getSessionById('root')?.updated_at, activity);
+
+    sessionsDb.createSession('root', 'codex', workspacePath, 'Root', activity, activity, transcript);
+    assert.equal(sessionsDb.getSessionById('root')?.project_path, target.project_path);
+    assert.equal(sessionsDb.getSessionById('root')?.jsonl_path, transcript);
+    assert.equal(sessionsDb.getSessionById('root')?.provider_session_id, 'root');
+    createFork('new-fork', 'root');
+    assert.equal(sessionsDb.getSessionById('new-fork')?.project_path, target.project_path);
+    assert.equal(sessionsDb.getSessionById('new-fork')?.provider_project_path, workspacePath);
+    assert.equal(sessionsDb.getSessionById('new-fork')?.forked_from_session_id, 'root');
+
+    assert.equal((await move('unrelated', source.project_id, third.project_id)).status, 200);
+    assert.equal(sessionsDb.getSessionById('unrelated')?.project_path, third.project_path);
+    assert.equal((await move('root', target.project_id, third.project_id)).status, 200);
+    assert.equal(sessionsDb.getSessionById('root')?.provider_project_path, workspacePath);
   });
 });
 

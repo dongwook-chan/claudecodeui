@@ -16,6 +16,7 @@ const MAX_FORK_INDENT_DEPTH = 4;
 type SidebarProjectSessionsProps = {
   project: Project;
   isExpanded: boolean;
+  allowSessionDrag?: boolean;
   includeOffPagePins?: boolean;
   sessions: SessionWithProvider[];
   selectedSession: ProjectSession | null;
@@ -72,6 +73,7 @@ function SessionListSkeleton() {
 export default function SidebarProjectSessions({
   project,
   isExpanded,
+  allowSessionDrag = false,
   includeOffPagePins = true,
   sessions,
   selectedSession,
@@ -182,6 +184,16 @@ export default function SidebarProjectSessions({
   // row's options menu applies — so it is not selectable either.
   const isSessionRunning = (session: SessionWithProvider) =>
     activeSessions.has(session.id) && !backgroundSessionIds.has(session.id);
+  const getSessionDragProps = (sessionId: string, parentId: string | null) => {
+    if (!allowSessionDrag || isCompact || isSelecting || parentId || sessionId === sessionRenameId) return;
+    return {
+      draggable: true,
+      'data-session-move-id': sessionId,
+      'data-session-move-project': project.projectId,
+      title: t('sessions.dragToProject'),
+    };
+  };
+
   const selectableSessionIds = treeRows.filter(({ session }) => !isSessionRunning(session)).map(({ session }) => session.id);
   // Re-derived from the selectable rows rather than read straight off the
   // selection, so a row that started running after it was ticked drops out of
@@ -303,6 +315,7 @@ export default function SidebarProjectSessions({
               <div
                 key={session.id}
                 data-session-id={session.id}
+                {...getSessionDragProps(session.id, parentId)}
                 data-parent-session-id={parentId ?? undefined}
                 data-fork-depth={depth}
                 data-fork-branch={hasChildren || undefined}
