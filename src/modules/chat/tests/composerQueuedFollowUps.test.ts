@@ -418,8 +418,11 @@ test('what the user types while a follow-up is being queued stays in the compose
 
   await act(async () => { view.result.current.setInput('follow-up A'); });
   const pending = startSubmit(view);
-  await waitFor(() => assert.equal(appendRequestCount, 1));
-  assert.equal(view.result.current.input, '', 'the composer empties when the message is taken');
+  // The request can start before React commits the cleared composer state.
+  await waitFor(() => {
+    assert.equal(appendRequestCount, 1);
+    assert.equal(view.result.current.input, '', 'the composer empties when the message is taken');
+  });
 
   // The next follow-up, typed before the server has answered.
   await act(async () => { view.result.current.setInput('the next one, typed meanwhile'); });
