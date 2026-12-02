@@ -294,26 +294,16 @@ async function queryCodex(
     permissionMode = 'default'
   } = options;
 
-  // Callers pass the stable app session id; the SDK resumes threads with the
-  // provider-native id recorded on the session row.
-  const providerSessionId = context.resolveProviderSessionId(sessionId);
-
-  const resolvedModel = await context.resolveResumeModel(sessionId, model);
-
   const workingDirectory = cwd || projectPath || process.cwd();
   const { sandboxMode, approvalPolicy } = mapPermissionModeToCodexOptions(permissionMode);
-  const catalog = await context.getProviderModels();
-  const selectedModel = catalog.OPTIONS.find((option) => option.value === resolvedModel) || null;
-  const allowedEfforts = selectedModel?.effort?.values?.map((value) => value.value) || [];
-  const resolvedEffort = typeof effort === 'string' && effort !== 'default' && allowedEfforts.includes(effort)
-    ? effort as ModelReasoningEffort
-    : undefined;
+  let resolvedModel: string | undefined;
+  let resolvedEffort: ModelReasoningEffort | undefined;
 
   let codex: Codex;
   let thread: Thread;
   // Provider-native thread id (starts as the resume id, or is captured from
   // the stream for brand-new sessions).
-  let capturedSessionId = providerSessionId;
+  let capturedSessionId: string | null = null;
   let sessionCreatedSent = false;
   // A user abort ends the run on one of two paths (the loop breaks, or the SDK
   // throws its AbortError); either way it is reported as a cancellation.
@@ -386,6 +376,15 @@ async function queryCodex(
   };
 
   try {
+    const providerSessionId = context.resolveProviderSessionId(sessionId);
+    capturedSessionId = providerSessionId;
+    resolvedModel = await context.resolveResumeModel(sessionId, model);
+    const catalog = await context.getProviderModels();
+    const allowedEfforts = catalog.OPTIONS.find((option) => option.value === resolvedModel)?.effort?.values
+      .map((value) => value.value) ?? [];
+    resolvedEffort = typeof effort === 'string' && effort !== 'default' && allowedEfforts.includes(effort)
+      ? effort as ModelReasoningEffort
+      : undefined;
     // The SDK finds the bundled CLI by itself; the user's own Codex is handed
     // over with the PATH helpers the SDK would otherwise add for the bundle.
     const cli = resolveCodexCli();
@@ -494,6 +493,8 @@ async function queryCodex(
             continue;
           }
 
+          if (event.type === 'error' && /^Reconnecting\.\.\. \d+\/\d+\b/i.test(event.message)) continue;
+
           // A new exec starts its SDK item counter over. Keep its live progress
           // rows distinct from the interrupted attempt's rows.
           const transformed = transformCodexEvent(attempt > 0 && 'item' in event
@@ -503,8 +504,12 @@ async function queryCodex(
           // Normalize the transformed event into NormalizedMessage(s) via adapter
           const normalizedMsgs = context.normalizeMessage(transformed, capturedSessionId || sessionId || null);
           for (const msg of normalizedMsgs) {
-            if (msg.kind === 'error' && (event.type === 'turn.failed' || event.type === 'error')) errorSurfaced = true;
-            sendMessage(ws, msg);
+            if (msg.kind === 'error' && (event.type === 'turn.failed' || event.type === 'error')) {
+              if (!errorSurfaced) sendMessage(ws, { ...msg, id: runId });
+              errorSurfaced = true;
+            } else {
+              sendMessage(ws, msg);
+            }
           }
 
           if ((event.type === 'turn.failed' || event.type === 'error') && !terminalFailure) {
@@ -549,12 +554,15 @@ async function queryCodex(
     // Send the terminal completion event — skipped for aborted runs, whose
     // terminal `complete` (aborted: true) was already sent by abort-session.
     const runSession = activeCodexSessions.get(sessionKey() || '');
-    const runAborted = runSession?.status === 'aborted' || abortController.signal.aborted;
+    const runAborted = (runSession?.abortController === abortController && runSession.status === 'aborted')
+      || abortController.signal.aborted;
+    // Preserve an error already shown before the user stops the draining stream.
+    if (terminalFailure) reportFailure('CODEX_TURN_FAILED', streamError);
     if (!runAborted) {
-      if (terminalFailure || streamError) {
-        reportFailure(terminalFailure ? 'CODEX_TURN_FAILED' : 'CODEX_STREAM_ERROR', streamError);
-        terminalFailure ??= streamError ?? null;
-      } else if (!sawTurnCompleted || !sawAssistantMessage) {
+      if (!terminalFailure && streamError) {
+        reportFailure('CODEX_STREAM_ERROR', streamError);
+        terminalFailure = streamError;
+      } else if (!terminalFailure && (!sawTurnCompleted || !sawAssistantMessage)) {
         const code = sawTurnCompleted ? 'CODEX_EMPTY_RESPONSE' : 'CODEX_INCOMPLETE_STREAM';
         terminalFailure = new Error(code);
         reportFailure(code);
@@ -583,10 +591,13 @@ async function queryCodex(
     const runError = error instanceof Error ? error : new Error(String(error));
     // Only our cancellation signal/state proves a user abort. A transport can
     // throw AbortError (or say "aborted") without the user pressing Stop.
-    const wasAborted = session?.status === 'aborted' || abortController.signal.aborted;
+    const wasAborted = (session?.abortController === abortController && session.status === 'aborted')
+      || abortController.signal.aborted;
 
-    if (!wasAborted) {
+    if (!wasAborted || terminalFailure) {
       reportFailure(terminalFailure ? 'CODEX_TURN_FAILED' : 'CODEX_STREAM_ERROR', runError);
+    }
+    if (!wasAborted) {
       sendMessage(ws, createCompleteMessage({
         provider: 'codex',
         sessionId: capturedSessionId || sessionId || null,
@@ -600,7 +611,7 @@ async function queryCodex(
     // Update session status
     if (sessionKey()) {
       const session = activeCodexSessions.get(sessionKey() || '');
-      if (session) {
+      if (session?.abortController === abortController) {
         session.status = session.status === 'aborted' ? 'aborted' : 'completed';
       }
     }

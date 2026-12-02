@@ -19,6 +19,7 @@ async function runFixture(
   thread: Thread | ((options: ThreadOptions) => Thread),
   resumeThread?: (id: string, options: ThreadOptions) => Thread,
   onFrame?: (frame: NormalizedMessage) => void,
+  preparation: Partial<ProviderRuntimeContext> = {},
 ) {
   const frames: NormalizedMessage[] = [];
   const failures: SessionRuntimeFailure[] = [];
@@ -37,6 +38,7 @@ async function runFixture(
       return event.type === 'error' || event.type === 'turn_failed' || event.itemType === 'error'
         ? [createNormalizedMessage({ kind: 'error', provider: 'codex', content: 'Provider failure' })] : [];
     },
+    ...preparation,
   };
   await codexRuntime.run('PRIVATE USER PROMPT', { sessionId: 'app-failure', cwd: process.cwd() }, {
     isWebSocketWriter: true, send: (frame) => {
@@ -96,6 +98,41 @@ test('a nonfatal item error neither fails a recovered turn nor hides a later ter
   assert.equal(disconnected.failures.length, 1);
   assert.equal(disconnected.frames.filter((frame) => frame.kind === 'error').length, 2);
 });
+
+test('a recovered top-level reconnect event is not a failed turn', async (t) => {
+  const result = await runFixture(t, scripted([
+    { type: 'error', message: 'Reconnecting... 1/2 (stream disconnected before completion)' }, reply, complete,
+  ]));
+  assert.equal(result.failures.length, 0);
+  assert.equal(result.frames.filter((frame) => frame.kind === 'error').length, 0);
+  assert.equal(result.frames.filter((frame) => frame.kind === 'complete' && frame.exitCode === 0).length, 1);
+});
+
+for (const preparation of ['resolveResumeModel', 'getProviderModels'] as const) {
+  test(`failure during ${preparation} is journaled before the SDK starts`, async (t) => {
+    const result = await runFixture(t, scripted([complete]), undefined, undefined, {
+      [preparation]: async () => { throw new Error('Preparation unavailable'); },
+    });
+    assert.equal(result.failures.length, 1);
+    assert.equal(result.failures[0].code, 'CODEX_STREAM_ERROR');
+    assert.equal(result.failures[0].diagnostics.eventCount, 0);
+    assert.equal(result.failures[0].diagnostics.providerSessionId, null);
+    assert.equal(result.frames.filter((frame) => frame.kind === 'error').length, 1);
+    assert.equal(result.frames.filter((frame) => frame.kind === 'complete' && frame.exitCode === 1).length, 1);
+  });
+}
+
+for (const error of [undefined, new Error('aborted')]) {
+  test(`Stop after turn.failed retains one failure with no second completion (${error ? 'throw' : 'return'})`, async (t) => {
+    const result = await runFixture(t, scripted([{ type: 'turn.failed', error: { message: 'fatal' } }], error, true));
+    assert.equal(result.failures.length, 1);
+    assert.equal(result.failures[0].code, 'CODEX_TURN_FAILED');
+    const errors = result.frames.filter((frame) => frame.kind === 'error');
+    assert.equal(errors.length, 1);
+    assert.equal(errors[0].id, result.failures[0].id);
+    assert.equal(result.frames.filter((frame) => frame.kind === 'complete').length, 0);
+  });
+}
 
 test('actual Stop does not become a transport failure or duplicate completion', async (t) => {
   const result = await runFixture(t, scripted([], new Error('aborted'), true));
