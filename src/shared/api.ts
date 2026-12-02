@@ -289,6 +289,8 @@ export const api = {
   // `upToAnchorId` (all of it when omitted). The source is left untouched.
   forkSession: (sessionId: string, body: { upToAnchorId?: string; title?: string } = {}) =>
     post(`/api/providers/sessions/${encodeURIComponent(sessionId)}/fork`, body),
+  moveSession: (sessionId: string, sourceProjectId: string, targetProjectId: string) =>
+    post(`/api/providers/sessions/${encodeURIComponent(sessionId)}/move`, { sourceProjectId, targetProjectId }),
   // Starts the session's next message on a fresh context. Its history stays
   // visible; `cleared` is false when there was no context to clear.
   clearSessionContext: (sessionId: string) =>

@@ -8,7 +8,7 @@ import { useSidebarController } from '@/modules/sidebar/hooks/useSidebarControll
 import { useTaskMaster, useTasksSettings } from '@/modules/task-master';
 import { usePaletteOps } from '@/modules/command-palette';
 import { useBackgroundSessionIdSet, useBusySessionIdSet } from '@/shared/context/SessionProtectionContext';
-import type { LLMProvider, LoadingProgress, MCPServerStatus, Project, ProjectSession, SidebarProjectListProps } from '@/shared/types';
+import type { LLMProvider, LoadingProgress, MCPServerStatus, Project, ProjectSession, SessionMoveResult, SidebarProjectListProps } from '@/shared/types';
 import SidebarCollapsed from '@/modules/sidebar/SidebarCollapsed';
 import SidebarContent from '@/modules/sidebar/SidebarContent';
 import SidebarModals from '@/modules/sidebar/SidebarModals';
@@ -22,6 +22,7 @@ type SidebarProps = {
   onProjectSelect: (project: Project) => void;
   onSessionSelect: (session: ProjectSession) => void;
   onNewSession: (project: Project) => void;
+  onSessionsMoved?: (result: SessionMoveResult) => Promise<void>;
   onSessionDelete?: (sessionId: string) => void;
   onLoadMoreSessions?: (projectId: string) => Promise<void> | void;
   // `projectId` is the DB identifier; the sidebar hands it back to the parent
@@ -51,6 +52,7 @@ function Sidebar({
   onProjectSelect,
   onSessionSelect,
   onNewSession,
+  onSessionsMoved,
   onSessionDelete,
   onLoadMoreSessions,
   onProjectDelete,
@@ -142,6 +144,7 @@ function Sidebar({
     refreshProjects,
     updateSessionSummary,
     forkSession,
+    moveSession,
     collapseSidebar: handleCollapseSidebar,
     expandSidebar: handleExpandSidebar,
     setShowNewProject,
@@ -160,6 +163,7 @@ function Sidebar({
     onRefresh,
     onProjectSelect,
     onSessionSelect,
+    onSessionsMoved,
     onSessionDelete,
     onLoadMoreSessions,
     onProjectDelete,
@@ -227,6 +231,7 @@ function Sidebar({
     onArchiveSession: archiveSession,
     onDeleteSession: showDeleteSessionConfirmation,
     onForkSession: forkSession,
+    onMoveSession: moveSession,
     onLoadMoreSessions: loadMoreSessionsForProject,
     onNewSession,
     onStartEditingSession: startEditingSession,

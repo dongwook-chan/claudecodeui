@@ -3,7 +3,7 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 
 import { projectsDb, sessionPinsDb, sessionsDb } from '@/modules/database/index.js';
-import { broadcastSessionUpserted, chatRunRegistry } from '@/modules/websocket/index.js';
+import { broadcastSessionUpserted, broadcastToConnectedClients, chatRunRegistry } from '@/modules/websocket/index.js';
 import { providerRegistry } from '@/modules/providers/provider.registry.js';
 import { listBusyClaudeCliSessions } from '@/modules/providers/services/claude-cli-liveness.service.js';
 import { providerCapabilitiesService } from '@/modules/providers/services/provider-capabilities.service.js';
@@ -211,7 +211,7 @@ async function readClearedContextSegment(
  * since the last clear.
  */
 async function readCurrentContextHistory(
-  session: { session_id: string; provider: string; provider_session_id: string | null; project_path: string | null; jsonl_path: string | null },
+  session: NonNullable<ReturnType<typeof sessionsDb.getSessionById>>,
   requestedLimit: number | null,
   requestedOffset: number,
 ): Promise<FetchHistoryResult> {
@@ -232,7 +232,7 @@ async function readCurrentContextHistory(
   const provider = session.provider as LLMProvider;
   const providerSessions = providerRegistry.resolveProvider(provider).sessions;
   const providerSessionId = session.provider_session_id;
-  const projectPath = session.project_path ?? '';
+  const projectPath = session.provider_project_path ?? session.project_path ?? '';
 
   // Claude and Codex history readers parse `jsonl_path` itself, so a page
   // can be sliced from the stat-validated full-transcript cache instead of
@@ -485,6 +485,29 @@ export const sessionsService = {
     };
   },
 
+  /** The providers route moves the session family and notifies open workspaces. */
+  moveSessionById(sessionId: string, sourceProjectId: string, targetProjectId: string) {
+    const result = sessionsDb.moveSessionFamily(sessionId, sourceProjectId, targetProjectId);
+    if (result.status === 'missing') {
+      throw new AppError('The session or destination project is unavailable.', {
+        code: 'SESSION_MOVE_NOT_FOUND',
+        statusCode: 404,
+      });
+    }
+    if (result.status === 'stale') {
+      throw new AppError('The session no longer belongs to the source project.', {
+        code: 'SESSION_MOVE_SOURCE_CHANGED',
+        statusCode: 409,
+      });
+    }
+
+    const placement = { sourceProjectId, targetProjectId, sessionIds: result.sessionIds };
+    if (placement.sessionIds.length > 0) {
+      broadcastToConnectedClients(JSON.stringify({ kind: 'sessions_moved', ...placement }));
+    }
+    return placement;
+  },
+
   /**
    * Branches a session into an independent one containing its conversation up
    * to `upToAnchorId` (the whole thing when omitted).
@@ -528,7 +551,7 @@ export const sessionsService = {
     const forked = await fork.forkSession({
       providerSessionId: source.provider_session_id,
       jsonlPath: source.jsonl_path,
-      projectPath: source.project_path ?? '',
+      projectPath: source.provider_project_path ?? source.project_path ?? '',
       upToAnchorId: options.upToAnchorId,
       title: sessionName,
     });
@@ -554,7 +577,7 @@ export const sessionsService = {
     return {
       sessionId: forkSessionId,
       provider,
-      projectPath: source.project_path ?? '',
+      projectPath: sessionsDb.getSessionById(forkSessionId)?.project_path ?? '',
       sessionName,
     };
   },
@@ -731,7 +754,7 @@ export const sessionsService = {
     }
 
     const provider = session.provider as LLMProvider;
-    const projectPath = session.project_path ?? '';
+    const projectPath = session.provider_project_path ?? session.project_path ?? '';
     const requestedLimit = options.limit ?? null;
     const requestedOffset = options.offset ?? 0;
 

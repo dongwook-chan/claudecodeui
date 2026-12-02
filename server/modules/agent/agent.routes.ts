@@ -35,6 +35,7 @@ type AgentSessionRow = {
   provider: string;
   provider_session_id: string | null;
   project_path: string | null;
+  provider_project_path?: string | null;
 };
 
 type AgentRouterDependencies = {
@@ -1041,8 +1042,9 @@ export function createAgentRouter(dependencies: AgentRouterDependencies): expres
 
       // A continued session runs where it lives, as a chat send does; a
       // request that resolved to another directory is not that session.
-      if (sessionRow && sessionRow.project_path && normalizeProjectPath(sessionRow.project_path) !== finalProjectPath) {
-        throw new Error(`Session "${sessionRow.session_id}" belongs to project ${sessionRow.project_path}, not ${finalProjectPath}`);
+      const sessionWorkingDirectory = sessionRow?.provider_project_path ?? sessionRow?.project_path;
+      if (sessionRow && sessionWorkingDirectory && normalizeProjectPath(sessionWorkingDirectory) !== finalProjectPath) {
+        throw new Error(`Session "${sessionRow.session_id}" belongs to project ${sessionWorkingDirectory}, not ${finalProjectPath}`);
       }
 
       // Register project path in DB (or reuse existing active registration)

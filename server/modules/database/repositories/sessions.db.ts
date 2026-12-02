@@ -8,6 +8,7 @@ type SessionRow = {
   provider: string;
   provider_session_id: string | null;
   project_path: string | null;
+  provider_project_path: string | null;
   jsonl_path: string | null;
   custom_name: string | null;
   /** Model this session runs with; NULL until the app records one for it. */
@@ -41,7 +42,7 @@ function preservePinsOnReplacement(sourceId: string, targetId: string, replace: 
 }
 
 const SESSION_ROW_COLUMNS =
-  'session_id, provider, provider_session_id, project_path, jsonl_path, custom_name, model, effort, permission_mode, forked_from_session_id, isArchived, created_at, updated_at';
+  'session_id, provider, provider_session_id, project_path, provider_project_path, jsonl_path, custom_name, model, effort, permission_mode, forked_from_session_id, isArchived, created_at, updated_at';
 
 const SQLITE_UTC_TIMESTAMP_REGEX = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/;
 
@@ -109,24 +110,27 @@ export const sessionsDb = {
     const updatedAtValue = normalizeTimestamp(updatedAt);
     const normalizedProjectPath = normalizeProjectPathForProvider(provider, projectPath);
 
-    // First, ensure the project path is recorded in the projects table,
-    // since it's a foreign key in the sessions table.
-    projectsDb.createProjectPath(normalizedProjectPath);
-
     const existing = db
       .prepare(
-        `SELECT session_id FROM sessions
+        `SELECT session_id, provider_project_path FROM sessions
          WHERE provider_session_id = ? AND provider = ?
          LIMIT 1`
       )
-      .get(providerSessionId, provider) as { session_id: string } | undefined;
+      .get(providerSessionId, provider) as Pick<SessionRow, 'session_id' | 'provider_project_path'> | undefined;
+
+    // A manually filed session already references its chosen project. Its
+    // provider scan must not resurrect the original project or refile it.
+    const known = existing ?? sessionsDb.getSessionById(providerSessionId);
+    if (!known?.provider_project_path) {
+      projectsDb.createProjectPath(normalizedProjectPath);
+    }
 
     if (existing) {
       db.prepare(
         `UPDATE sessions SET
            provider = ?,
            updated_at = COALESCE(?, CURRENT_TIMESTAMP),
-           project_path = ?,
+           project_path = CASE WHEN provider_project_path IS NULL THEN ? ELSE project_path END,
            jsonl_path = ?,
            isArchived = CASE WHEN ? IS NULL OR julianday(?) > julianday(updated_at) THEN 0 ELSE isArchived END,
            custom_name = CASE
@@ -158,7 +162,7 @@ export const sessionsDb = {
          provider = excluded.provider,
          provider_session_id = excluded.provider_session_id,
          updated_at = excluded.updated_at,
-         project_path = excluded.project_path,
+         project_path = CASE WHEN sessions.provider_project_path IS NULL THEN excluded.project_path ELSE sessions.project_path END,
          jsonl_path = excluded.jsonl_path,
          isArchived = CASE WHEN ? IS NULL OR julianday(excluded.updated_at) > julianday(sessions.updated_at) THEN 0 ELSE sessions.isArchived END,
          custom_name = CASE
@@ -179,6 +183,55 @@ export const sessionsDb = {
     );
 
     return providerSessionId;
+  },
+
+  /**
+   * The providers service files a complete fork family in one transaction.
+   * Walk upward and downward so every same-project relative moves, even through
+   * archived rows and when the selected row is an off-page ancestor or child.
+   */
+  moveSessionFamily(sessionId: string, sourceProjectId: string, targetProjectId: string) {
+    const db = getConnection();
+    return db.transaction(() => {
+      const session = sessionsDb.getSessionById(sessionId);
+      const source = projectsDb.getProjectById(sourceProjectId);
+      const target = projectsDb.getProjectById(targetProjectId);
+      if (!session || session.isArchived || !target || target.isArchived) {
+        return { status: 'missing' } as const;
+      }
+      if (session.project_path === target.project_path) {
+        return { status: 'moved', sessionIds: [] } as const;
+      }
+      if (!source || source.isArchived || session.project_path !== source.project_path) {
+        return { status: 'stale' } as const;
+      }
+
+      const moved = db.prepare(`
+        WITH RECURSIVE family(id, parent_id) AS (
+          SELECT session_id, forked_from_session_id FROM sessions WHERE session_id = @sessionId
+          UNION
+          SELECT parent.session_id, parent.forked_from_session_id
+          FROM family JOIN sessions AS parent ON parent.session_id = family.parent_id
+          WHERE parent.project_path = @source AND parent.provider = @provider
+          UNION
+          SELECT child.session_id, child.forked_from_session_id
+          FROM family JOIN sessions AS child ON child.forked_from_session_id = family.id
+          WHERE child.project_path = @source AND child.provider = @provider
+        )
+        UPDATE sessions
+        SET provider_project_path = COALESCE(provider_project_path, project_path),
+            project_path = @target
+        WHERE session_id IN (SELECT id FROM family)
+        RETURNING session_id
+      `).all({
+        sessionId,
+        source: source.project_path,
+        target: target.project_path,
+        provider: session.provider,
+      }) as Pick<SessionRow, 'session_id'>[];
+
+      return { status: 'moved', sessionIds: moved.map((row) => row.session_id) } as const;
+    }).immediate();
   },
 
   /**
@@ -230,25 +283,29 @@ export const sessionsDb = {
     permissionMode?: string | null;
   }): string {
     const db = getConnection();
-    const normalizedProjectPath = normalizeProjectPathForProvider(input.provider, input.projectPath);
-
-    projectsDb.createProjectPath(normalizedProjectPath);
-
     // The watcher may already have created a row for the new transcript. Its
     // id is the provider-native one, which is what this row claims, so replace
     // it rather than leaving two sidebar entries for one conversation.
     db.transaction(() => preservePinsOnReplacement(input.providerSessionId, input.sessionId, () => {
+      // The source can move while the provider makes the native copy. Read its
+      // placement at insert time and keep the native copy in its original cwd.
+      const source = sessionsDb.getSessionById(input.forkedFromSessionId);
+      const movedSource = source?.provider === input.provider && source.provider_project_path ? source : null;
+      const projectPath = movedSource?.project_path ?? normalizeProjectPathForProvider(input.provider, input.projectPath);
+      if (!movedSource?.project_path) projectsDb.createProjectPath(projectPath);
+
       db.prepare('DELETE FROM sessions WHERE session_id = ? AND session_id <> ?')
         .run(input.providerSessionId, input.sessionId);
       db.prepare(
-        `INSERT INTO sessions (session_id, provider, provider_session_id, custom_name, project_path, jsonl_path, model, effort, permission_mode, forked_from_session_id, isArchived, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`
+        `INSERT INTO sessions (session_id, provider, provider_session_id, custom_name, project_path, provider_project_path, jsonl_path, model, effort, permission_mode, forked_from_session_id, isArchived, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`
       ).run(
         input.sessionId,
         input.provider,
         input.providerSessionId,
         input.customName,
-        normalizedProjectPath,
+        projectPath,
+        movedSource?.provider_project_path ?? null,
         input.jsonlPath,
         input.model,
         input.effort,

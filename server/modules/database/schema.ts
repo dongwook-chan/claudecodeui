@@ -132,6 +132,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     provider_session_id TEXT,
     custom_name TEXT,
     project_path TEXT,
+    -- A manual move keeps the provider's original working directory here.
+    provider_project_path TEXT,
     jsonl_path TEXT,
     -- Model and reasoning effort this session runs with. Written when the user
     -- changes either selection and on every send, so reopening a session

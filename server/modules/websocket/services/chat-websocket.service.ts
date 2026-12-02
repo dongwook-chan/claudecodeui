@@ -290,8 +290,8 @@ async function dispatchRun(
     images: uniqueAttachments.filter(isImageAttachmentDescriptor),
     files: uniqueAttachments.filter((descriptor) => !isImageAttachmentDescriptor(descriptor)),
     sessionId,
-    cwd: clientOptions.cwd ?? session.project_path ?? undefined,
-    projectPath: session.project_path ?? clientOptions.projectPath,
+    cwd: session.provider_project_path ?? clientOptions.cwd ?? session.project_path ?? undefined,
+    projectPath: session.provider_project_path ?? session.project_path ?? clientOptions.projectPath,
   };
 
   let failure: string | null = null;
@@ -467,7 +467,7 @@ function handleChatSideQuestion(
         sessionId,
         provider,
         providerSessionId: session.provider_session_id,
-        projectPath: session.project_path,
+        projectPath: session.provider_project_path ?? session.project_path,
         sideQuestionId,
         question,
         model,
