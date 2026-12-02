@@ -62,3 +62,7 @@ export type { ChatTurnDispatchResult } from './types.js';
 
 // Scheduled Messages uses the same queued-draft reader as WebSocket dispatch.
 export { readQueuedChatMessage } from './utils.js';
+
+// Provider synchronizers use these shared contracts and helpers for native fork imports.
+export type { ProviderTranscriptSession } from './types.js';
+export { getOpenCodeDatabasePath, normalizeProviderTimestamp, readJsonRecord, unwrapJsonStringLiteral } from './utils.js';
