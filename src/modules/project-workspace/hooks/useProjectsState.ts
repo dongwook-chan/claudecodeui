@@ -326,7 +326,7 @@ const projectFromRegistration = (project: Project): Project => ({
   taskmaster: project.taskmaster,
 });
 
-const removeSessionFromProject = (project: Project, sessionIdToDelete: string): Project => {
+const removeSessionFromProject = (project: Project, sessionIdToDelete: string, activeProjectId?: string): Project => {
   const sessions = project.sessions ?? [];
   let changed = false;
   const nextSessions = sessions.filter((session) => {
@@ -339,8 +339,9 @@ const removeSessionFromProject = (project: Project, sessionIdToDelete: string): 
     changed = true;
     return { ...session, forkAncestors: ancestors.filter((ancestor) => ancestor.id !== sessionIdToDelete) };
   });
-  if (!changed) return project;
+  if (!changed && activeProjectId !== project.projectId) return project;
 
+  // A branch removal can affect active sessions outside the loaded pages.
   const updatedProject: Project = {
     ...project,
     sessions: nextSessions,
@@ -1161,7 +1162,7 @@ export function useProjectsState({
   );
 
   const handleSessionDelete = useCallback(
-    (sessionIdToDelete: string) => {
+    (sessionIdToDelete: string, activeProjectId?: string) => {
       clearSessionAttention(sessionIdToDelete);
 
       if (selectedSession?.id === sessionIdToDelete) {
@@ -1170,7 +1171,7 @@ export function useProjectsState({
       }
 
       setProjects((prevProjects) =>
-        prevProjects.map((project) => removeSessionFromProject(project, sessionIdToDelete)),
+        prevProjects.map((project) => removeSessionFromProject(project, sessionIdToDelete, activeProjectId)),
       );
     },
     [clearSessionAttention, navigate, selectedSession?.id],

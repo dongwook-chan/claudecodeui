@@ -24,7 +24,7 @@ type SidebarProps = {
   onSessionSelect: (session: ProjectSession) => void;
   onNewSession: (project: Project) => void;
   onSessionsMoved?: (result: SessionMoveResult) => Promise<void>;
-  onSessionDelete?: (sessionId: string) => void;
+  onSessionDelete?: (sessionId: string, activeProjectId?: string) => void;
   onLoadMoreSessions?: (projectId: string) => Promise<void> | void;
   // `projectId` is the DB identifier; the sidebar hands it back to the parent
   // when the delete flow completes.
@@ -131,7 +131,9 @@ function Sidebar({
     saveProjectName,
     showDeleteSessionConfirmation,
     archiveSession,
-    confirmDeleteSession,
+    cancelDeletion,
+    confirmSessionRemoval,
+    retrySessionRemoval,
     sessionSelection,
     setProjectSessionSelection,
     toggleSessionSelected,
@@ -152,7 +154,6 @@ function Sidebar({
     expandSidebar: handleExpandSidebar,
     setShowNewProject,
     setSearchFilter,
-    setPendingDeletion,
     setShowVersionModal,
   } = useSidebarController({
     subscribeToSessionEvents: subscribe,
@@ -261,9 +262,10 @@ function Sidebar({
         onCloseNewProject={() => setShowNewProject(false)}
         onProjectCreated={handleProjectCreated}
         pendingDeletion={pendingDeletion}
-        onCancelDeletion={() => setPendingDeletion(null)}
+        onCancelDeletion={cancelDeletion}
         onConfirmDeleteProject={confirmDeleteProject}
-        onConfirmDeleteSession={confirmDeleteSession}
+        onConfirmSessionRemoval={confirmSessionRemoval}
+        onRetrySessionRemoval={retrySessionRemoval}
         onConfirmDeleteSessions={confirmDeleteSessions}
         showVersionModal={showVersionModal}
         onCloseVersionModal={() => setShowVersionModal(false)}
