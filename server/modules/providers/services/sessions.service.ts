@@ -198,7 +198,7 @@ async function deleteSessionFiles(removed: RemovedSessions, files: ReadonlySet<s
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
       }
     }
-    sessionsDb.deleteSessions(removed.sessionIds);
+    sessionsDb.deleteSessions(removed.sessionIds, files);
   } catch (error) {
     for (const { original, temporary } of staged.reverse()) {
       try {
@@ -1050,7 +1050,7 @@ export const sessionsService = {
       const transcripts = force && options.deletedFromDisk ? getRemovalTranscripts(sessions) : new Map<string, string[]>();
       const codexPaths = new Set(sessions.filter((session) => session.provider === 'codex')
         .flatMap((session) => transcripts.get(session.session_id) ?? []));
-      const dependents = await findCodexHistoryDependents(codexPaths, new Set(sessionIds));
+      const dependents = await findCodexHistoryDependents(codexPaths, new Set(sessionIds), true);
       const blockers = getRemovalBlockers(dependents, sessionIds, transcripts);
       if (blockers.length) {
         throw new AppError('Other Codex sessions reference transcripts that would be erased.', {

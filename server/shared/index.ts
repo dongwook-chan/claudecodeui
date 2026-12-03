@@ -6,7 +6,10 @@ export type { AnyRecord, ProviderRuntimeContext, ProviderRuntimeWriter } from '.
 export type { SessionPinRecord } from './types.js';
 // Providers uses these shared request payloads, validators and response helpers.
 export type { CustomProviderModelEffort, CustomProviderModelInput, LLMProvider, McpScope, McpTransport, ProviderSkillCreateFile, ProviderSkillCreateInput, UpsertProviderMcpServerInput } from './types.js';
-export { AppError, asyncHandler, createApiSuccessResponse, SIDE_QUESTION_ID_PATTERN } from './utils.js';
+export {
+  AppError, asyncHandler, createApiSuccessResponse, extractFirstValidJsonlData, readObjectRecord,
+  SIDE_QUESTION_ID_PATTERN,
+} from './utils.js';
 
 // Providers uses the shared history and runtime summary contracts through this barrel.
 export type { BackgroundTaskSummary, ClearedContextSegment, FetchHistoryOptions, FetchHistoryResult, NormalizedMessage, WorkflowAgentActivity } from './types.js';

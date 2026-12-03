@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
-import { closeConnection, initializeDatabase, sessionsDb } from '@/modules/database/index.js';
+import { closeConnection, codexHistoryReferencesDb, initializeDatabase, sessionsDb } from '@/modules/database/index.js';
 import { CodexSessionSynchronizer } from '@/modules/providers/list/codex/codex-session-synchronizer.provider.js';
 import { CodexSessionsProvider, parseCodexExecScript, readCodexMemoryCitations } from '@/modules/providers/list/codex/codex-sessions.provider.js';
 
@@ -87,6 +87,29 @@ test('Codex synchronizer preserves the title assigned when CloudCLI creates a se
     restoreHomeDir();
     await rm(tempRoot, { recursive: true, force: true });
   }
+});
+
+test('Codex synchronizer persists the reference from a rollout header and refreshes it after rewrite', async () => {
+  await withIsolatedDatabase(async () => {
+    const directory = await mkdtemp(path.join(os.tmpdir(), 'codex-history-index-'));
+    try {
+      const file = path.join(directory, 'rollout-child.jsonl');
+      const payload = { id: 'child', cwd: directory, forked_from_id: 'parent' };
+      const write = (value: unknown) => writeFile(file, JSON.stringify({ type: 'session_meta', payload: value }) + '\n');
+      const synchronizer = new CodexSessionSynchronizer();
+
+      await write({ ...payload, history_base: { thread_id: 'parent', end_byte_offset: 0 } });
+      assert.equal(await synchronizer.synchronizeFile(file), 'child');
+      closeConnection();
+      assert.equal(codexHistoryReferencesDb.list()[0]?.source_thread_id, 'parent');
+
+      await write(payload);
+      assert.equal(await synchronizer.synchronizeFile(file), 'child');
+      assert.equal(codexHistoryReferencesDb.list()[0]?.source_thread_id, null);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
 });
 
 test('Codex synchronizer skips sub-agent rollout files', { concurrency: false }, async () => {

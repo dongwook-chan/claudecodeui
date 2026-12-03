@@ -1,8 +1,12 @@
 import os from 'node:os';
 import path from 'node:path';
-import { readFile } from 'node:fs/promises';
+import { readFile, stat } from 'node:fs/promises';
 
 import { sessionsDb } from '@/modules/database/index.js';
+import {
+  rememberCodexHistoryHeader,
+  warmCodexHistoryIndex,
+} from '@/modules/providers/list/codex/codex-history-index.provider.js';
 import {
   buildLookupMap,
   extractFirstValidJsonlData,
@@ -65,6 +69,7 @@ export class CodexSessionSynchronizer implements IProviderSessionSynchronizer {
       processed += 1;
     }
 
+    await warmCodexHistoryIndex();
     return processed;
   }
 
@@ -101,6 +106,8 @@ export class CodexSessionSynchronizer implements IProviderSessionSynchronizer {
     filePath: string,
     nameMap: Map<string, string>
   ): Promise<ParsedSession | null> {
+    const info = await stat(filePath).catch(() => null);
+    if (!info?.isFile()) return null;
     const parsed = await extractFirstValidJsonlData(filePath, (rawData) => {
       const data = rawData as Record<string, unknown>;
       const payload = data.payload as Record<string, unknown> | undefined;
@@ -115,9 +122,11 @@ export class CodexSessionSynchronizer implements IProviderSessionSynchronizer {
         sessionId,
         projectPath,
         isSubagent: payload ? this.isSubagentSessionMeta(payload) : false,
+        historyMetadata: data.type === 'session_meta' ? payload : undefined,
       };
     });
 
+    if (parsed?.historyMetadata) rememberCodexHistoryHeader(filePath, info, parsed.historyMetadata);
     if (!parsed || parsed.isSubagent) {
       return null;
     }
