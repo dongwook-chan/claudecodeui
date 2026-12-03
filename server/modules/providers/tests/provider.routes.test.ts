@@ -930,6 +930,41 @@ test('deleting Codex history blocks retained references and permits deleting the
   });
 });
 
+test('permanent deletion discovers a new native Codex fork before the watcher imports it', async () => {
+  await withProviderServer(async (baseUrl, workspacePath) => {
+    const storage = path.join(workspacePath, 'sessions');
+    const archive = path.join(workspacePath, 'archived_sessions');
+    await mkdir(storage, { recursive: true });
+    await mkdir(archive);
+    const parentFile = path.join(storage, 'rollout-root.jsonl');
+    const childFile = path.join(archive, 'rollout-new-child.jsonl');
+    const metadata = (payload: unknown) => JSON.stringify({ type: 'session_meta', payload }) + '\n';
+    const parentContents = metadata({ id: 'root' });
+    await writeFile(parentFile, parentContents);
+    sessionsDb.createSession('root', 'codex', workspacePath, 'Root', undefined, undefined, parentFile);
+    const endpoint = `${baseUrl}/api/providers/sessions/root`;
+    const preview = await fetch(`${endpoint}/removal?force=true`);
+    assert.equal(preview.status, 200);
+    const { data } = await preview.json() as SessionRemovalPreviewResponse;
+    assert.deepEqual(data.singleBlockers, []);
+
+    await writeFile(childFile, metadata({
+      id: 'new-child',
+      forked_from_id: 'root',
+      history_base: { thread_id: 'root', end_byte_offset: Buffer.byteLength(parentContents) },
+    }));
+    const deletion = await fetch(`${endpoint}?force=true`, { method: 'DELETE' });
+    assert.equal(deletion.status, 409);
+    const { error } = await deletion.json() as SessionRemovalErrorResponse;
+    assert.equal(error.code, 'SESSION_HISTORY_IN_USE');
+    assert.equal(sessionsDb.getSessionById('new-child'), null);
+    const refreshed = await fetch(`${endpoint}/removal?force=true`);
+    const { data: updated } = await refreshed.json() as SessionRemovalPreviewResponse;
+    assert.deepEqual(updated.singleBlockers.map((blocker) => blocker.sessionId), ['new-child']);
+    assert.equal(await readFile(parentFile, 'utf8'), parentContents);
+  });
+});
+
 test('a branch with an invalid transcript rolls back previously staged files', async () => {
   await withProviderServer(async (baseUrl, workspacePath) => {
     const endpoint = `${baseUrl}/api/providers/sessions/root`;

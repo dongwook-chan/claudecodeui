@@ -181,6 +181,16 @@ CREATE TABLE IF NOT EXISTS session_runtime_failures (
 CREATE INDEX IF NOT EXISTS idx_session_runtime_failures_session ON session_runtime_failures(session_id, timestamp);
 `;
 
+/** Database initialization creates a rebuildable index of Codex transcript headers for Providers. */
+const CODEX_HISTORY_REFERENCES_TABLE_SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS codex_history_references (
+    transcript_path TEXT PRIMARY KEY NOT NULL,
+    file_version TEXT NOT NULL,
+    thread_id TEXT,
+    source_thread_id TEXT
+);
+`;
+
 export const LAST_SCANNED_AT_SQL = `
 CREATE TABLE IF NOT EXISTS scan_state (
   id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -358,4 +368,6 @@ ${USER_PREFERENCES_TABLE_SCHEMA_SQL}
 ${SESSION_DRAFTS_TABLE_SCHEMA_SQL}
 
 ${SUPERSEDED_PROVIDER_SESSIONS_TABLE_SCHEMA_SQL}
+
+${CODEX_HISTORY_REFERENCES_TABLE_SCHEMA_SQL}
 `;

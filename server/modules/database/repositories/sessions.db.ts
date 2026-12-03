@@ -1,4 +1,5 @@
 import { getConnection } from '@/modules/database/connection.js';
+import { codexHistoryReferencesDb } from '@/modules/database/repositories/codex-history-references.db.js';
 import { projectsDb } from '@/modules/database/repositories/projects.db.js';
 import { normalizeProjectPath } from '@/shared/index.js';
 import type { ClearedContextSegment, SessionForkAncestor } from '@/shared/index.js';
@@ -808,12 +809,13 @@ export const sessionsDb = {
   },
 
   /** Removes a prevalidated branch and its superseded mappings for the providers module. */
-  deleteSessions(sessionIds: readonly string[]): void {
+  deleteSessions(sessionIds: readonly string[], transcriptPaths: ReadonlySet<string>): void {
     getConnection().transaction(() => {
       for (const sessionId of sessionIds) {
         sessionsDb.clearSupersededProviderSessions(sessionId);
         sessionsDb.deleteSessionById(sessionId);
       }
+      for (const filePath of transcriptPaths) codexHistoryReferencesDb.forget(filePath);
     })();
   },
 
@@ -1055,6 +1057,14 @@ export const sessionsDb = {
     return db
       .prepare('DELETE FROM sessions WHERE provider_session_id = ? AND provider = ?')
       .run(providerSessionId, provider).changes > 0;
+  },
+
+  /** Resolves an earlier Codex transcript for Providers when a fork still reads it. */
+  getSupersededTranscriptPath(provider: string, providerSessionId: string): string | null {
+    const row = getConnection().prepare(
+      'SELECT jsonl_path FROM superseded_provider_sessions WHERE provider = ? AND provider_session_id = ?',
+    ).get(provider, providerSessionId) as { jsonl_path: string | null } | undefined;
+    return row?.jsonl_path ?? null;
   },
 
   /** Lists transcripts still read as conversation history for the providers module. */
