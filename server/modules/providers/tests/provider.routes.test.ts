@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
+import { writeFileSync } from 'node:fs';
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
@@ -8,7 +9,7 @@ import test from 'node:test';
 
 import express, { type NextFunction, type Request, type Response } from 'express';
 
-import { closeConnection, initializeDatabase, sessionsDb } from '@/modules/database/index.js';
+import { closeConnection, codexHistoryReferencesDb, initializeDatabase, sessionsDb } from '@/modules/database/index.js';
 import providerRouter from '@/modules/providers/provider.routes.js';
 import { providerRegistry } from '@/modules/providers/provider.registry.js';
 import type { sessionsService } from '@/modules/providers/services/sessions.service.js';
@@ -833,6 +834,55 @@ test('permanent deletion discovers a new native Codex fork before the watcher im
     assert.equal(await readFile(parentFile, 'utf8'), parentContents);
   });
 });
+
+for (const change of ['rewritten intermediate', 'new native fork', 'new indexed row'] as const) {
+  test(`permanent deletion preserves the parent after a ${change} during the reference scan`, async (t) => {
+    await withProviderServer(async (baseUrl, workspacePath) => {
+      const storage = path.join(workspacePath, 'sessions');
+      await mkdir(storage, { recursive: true });
+      const parentFile = path.join(storage, 'rollout-root.jsonl');
+      const intermediateFile = path.join(storage, 'rollout-middle.jsonl');
+      const retainedFile = path.join(storage, 'rollout-retained.jsonl');
+      const newFile = path.join(change === 'new indexed row' ? workspacePath : storage, 'rollout-new-child.jsonl');
+      const metadata = (payload: unknown) => JSON.stringify({ type: 'session_meta', payload }) + '\n';
+      const parentContents = metadata({ id: 'root' });
+      const rootReference = { thread_id: 'root', end_byte_offset: Buffer.byteLength(parentContents) };
+      const intermediateContents = metadata({ id: 'middle' });
+      await writeFile(parentFile, parentContents);
+      await writeFile(intermediateFile, intermediateContents);
+      await writeFile(retainedFile, metadata({
+        id: 'retained',
+        history_base: { thread_id: 'middle', end_byte_offset: Buffer.byteLength(intermediateContents) },
+      }));
+      sessionsDb.createSession('root', 'codex', workspacePath, 'Root', undefined, undefined, parentFile);
+      sessionsDb.createSession('retained', 'codex', workspacePath, 'Retained', undefined, undefined, retainedFile);
+
+      const save = codexHistoryReferencesDb.save.bind(codexHistoryReferencesDb);
+      let changed = false;
+      t.mock.method(codexHistoryReferencesDb, 'save', (...args: Parameters<typeof save>) => {
+        save(...args);
+        if (changed || args[0] !== intermediateFile) return;
+        changed = true;
+        if (change === 'rewritten intermediate') {
+          writeFileSync(intermediateFile, metadata({ id: 'middle', history_base: rootReference }));
+        } else {
+          writeFileSync(newFile, metadata({ id: 'new-child', history_base: rootReference }));
+          if (change === 'new indexed row') {
+            sessionsDb.createSession('new-child', 'codex', workspacePath, 'New', undefined, undefined, newFile);
+          }
+        }
+      });
+
+      const response = await fetch(`${baseUrl}/api/providers/sessions/root?force=true`, { method: 'DELETE' });
+      assert.equal(changed, true);
+      assert.equal(response.status, 409);
+      const { error } = await response.json() as SessionRemovalErrorResponse;
+      assert.equal(error.code, 'SESSION_REMOVAL_SCOPE_CHANGED');
+      assert.ok(sessionsDb.getSessionById('root'));
+      assert.equal(await readFile(parentFile, 'utf8'), parentContents);
+    });
+  });
+}
 
 test('a branch with an invalid transcript rolls back previously staged files', async () => {
   await withProviderServer(async (baseUrl, workspacePath) => {

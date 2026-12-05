@@ -992,7 +992,7 @@ export const sessionsService = {
     const transcripts = force ? getRemovalTranscripts(sessions) : new Map<string, string[]>();
     const codexPaths = new Set(sessions.filter((session) => session.provider === 'codex')
       .flatMap((session) => transcripts.get(session.session_id) ?? []));
-    const dependents = await findCodexHistoryDependents(codexPaths, new Set([sessionId]));
+    const { dependents } = await findCodexHistoryDependents(codexPaths, new Set([sessionId]));
 
     return {
       sessionCount: sessions.length,
@@ -1050,7 +1050,23 @@ export const sessionsService = {
       const transcripts = force && options.deletedFromDisk ? getRemovalTranscripts(sessions) : new Map<string, string[]>();
       const codexPaths = new Set(sessions.filter((session) => session.provider === 'codex')
         .flatMap((session) => transcripts.get(session.session_id) ?? []));
-      const dependents = await findCodexHistoryDependents(codexPaths, new Set(sessionIds), true);
+      let dependents: ReadonlyMap<string, ReadonlySet<string>>;
+      let unchanged: boolean;
+      try {
+        const history = await findCodexHistoryDependents(codexPaths, new Set(sessionIds), true);
+        dependents = history.dependents;
+        // Keep the final check and transcript staging in the same event-loop turn.
+        unchanged = history.isCurrent();
+      } catch (error) {
+        throw new AppError('Codex history could not be checked. Retry before erasing transcripts.', {
+          code: 'SESSION_HISTORY_UNVERIFIED', statusCode: 409, details: { reason: String(error) },
+        });
+      }
+      if (!unchanged) {
+        throw new AppError('Codex history changed during removal. Review and retry.', {
+          code: 'SESSION_REMOVAL_SCOPE_CHANGED', statusCode: 409,
+        });
+      }
       const blockers = getRemovalBlockers(dependents, sessionIds, transcripts);
       if (blockers.length) {
         throw new AppError('Other Codex sessions reference transcripts that would be erased.', {

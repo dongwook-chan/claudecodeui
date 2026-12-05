@@ -214,18 +214,25 @@ async function listNativeCodexTranscripts(transcriptPaths: ReadonlySet<string>):
   return paths.flat();
 }
 
+function sameEntries(first: ReadonlySet<string>, second: ReadonlySet<string>): boolean {
+  return first.size === second.size && [...first].every((entry) => second.has(entry));
+}
+
+function historyIndexEntries(rows: ReadonlyArray<{ session_id: string; jsonl_path: string }>): Set<string> {
+  return new Set(rows.map((row) => JSON.stringify([row.session_id, row.jsonl_path])));
+}
+
 /**
- * The removal preview uses indexed Codex references. Final deletion checks file
- * versions and discovers native rollouts that the watcher has not imported yet.
- * Both follow intermediate transcripts that need not be visible in the UI.
+ * Session removal uses this scan for previews and to check native history
+ * before erasure. Its final synchronous check must run just before staging.
  */
 export async function findCodexHistoryDependents(
   transcriptPaths: ReadonlySet<string>,
   excludedSessionIds: ReadonlySet<string>,
   verifyFiles = false,
-): Promise<Map<string, Set<string>>> {
+) {
   const dependents = new Map<string, Set<string>>();
-  if (transcriptPaths.size === 0) return dependents;
+  if (transcriptPaths.size === 0) return { dependents, isCurrent: () => true };
 
   const lookup = createCodexHistoryLookup();
   const sourceByPath = new Map<string, Promise<string | null>>();
@@ -286,7 +293,17 @@ export async function findCodexHistoryDependents(
       await collectSources(filePath, sessionId);
     }));
   }
-  return dependents;
+  if (!verifyFiles) return { dependents, isCurrent: () => true };
+
+  const initialIndex = historyIndexEntries(rows);
+  const currentNativeFiles = await listNativeCodexTranscripts(storagePaths);
+  const nativeInventoryUnchanged = sameEntries(new Set(nativeFiles), new Set(currentNativeFiles));
+  return {
+    dependents,
+    isCurrent: () => nativeInventoryUnchanged
+      && sameEntries(initialIndex, historyIndexEntries(sessionsDb.getHistoryTranscriptPaths(PROVIDER)))
+      && lookup.observedFilesUnchanged(),
+  };
 }
 
 /**

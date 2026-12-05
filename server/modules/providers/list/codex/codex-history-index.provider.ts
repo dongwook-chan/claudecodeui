@@ -1,4 +1,5 @@
 import type { Stats } from 'node:fs';
+import { statSync } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import path from 'node:path';
 
@@ -36,6 +37,7 @@ export function rememberCodexHistoryHeader(file: string, info: Stats, payload: u
 export function createCodexHistoryLookup() {
   const indexed = new Map(codexHistoryReferencesDb.list().map((row) => [row.transcript_path, row]));
   const pending = new Map<string, Promise<Header | null>>();
+  const observedVersions = new Map<string, string | null>();
   async function load(file: string, verify: boolean): Promise<Header | null> {
     const record = indexed.get(file);
     const cached = record ? { threadId: record.thread_id, sourceThreadId: record.source_thread_id } : null;
@@ -46,11 +48,13 @@ export function createCodexHistoryLookup() {
       info = await stat(file);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      if (verify) observedVersions.set(file, null);
       codexHistoryReferencesDb.forget(file);
       return null;
     }
-    if (!info.isFile()) return null;
     const version = fileVersion(info);
+    if (verify) observedVersions.set(file, version);
+    if (!info.isFile()) return null;
     if (record?.file_version === version) return cached;
     const header = await extractFirstValidJsonlData(file, (raw) => {
       const row = readObjectRecord(raw);
@@ -63,6 +67,18 @@ export function createCodexHistoryLookup() {
     referencedFiles: [...indexed.values()]
       .filter((row) => row.source_thread_id !== null)
       .map((row) => row.transcript_path),
+    observedFilesUnchanged(): boolean {
+      for (const [file, recorded] of observedVersions) {
+        let current: string | null = null;
+        try {
+          current = fileVersion(statSync(file));
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+        }
+        if (current !== recorded) return false;
+      }
+      return true;
+    },
     read(file: string, verify: boolean): Promise<Header | null> {
       const normalized = path.resolve(file);
       let result = pending.get(normalized);
