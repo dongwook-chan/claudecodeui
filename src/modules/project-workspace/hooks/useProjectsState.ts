@@ -10,6 +10,7 @@ import type { ServerEvent,
   ProjectSession, SessionMoveResult, IsSessionProcessing } from '@/shared/types';
 import { mergeProjectSelectionMetadata } from '@/modules/project-workspace/utils/projectSelectionMetadata';
 import { readSelectedProvider } from '@/shared/selectedProvider';
+import { getSessionReadPosition, startSessionReadTracking } from '@/shared/utils';
 
 type UseProjectsStateArgs = {
   sessionId?: string;
@@ -495,7 +496,7 @@ export function useProjectsState({
     sessionLookupRef.current = null;
   }, [sessionId]);
 
-  const markSessionAttention = useCallback((targetSessionId?: string | null) => {
+  const markSessionAttention = useCallback((targetSessionId: string, activityTime: unknown, isUpsert = false) => {
     if (!targetSessionId) {
       return;
     }
@@ -503,6 +504,23 @@ export function useProjectsState({
     const viewedSessionId = selectedSessionRef.current?.id ?? sessionId ?? null;
     if (targetSessionId === viewedSessionId) {
       return;
+    }
+
+    // Capture the pre-update boundary before the sidebar applies this event.
+    // An upsert may announce a whole turn after its answer was written.
+    if (!getSessionReadPosition(targetSessionId)) {
+      const previousSession = projectsRef.current
+        .map((project) => project.sessions?.find((row) => row.id === targetSessionId))
+        .find(Boolean);
+      const previousTime = Date.parse(previousSession?.lastActivity ?? '');
+      const eventTime = typeof activityTime === 'string' ? Date.parse(activityTime) : Number.NaN;
+      // A content frame is itself unread. A repeated metadata-only upsert
+      // at the known timestamp must not reclassify the last existing answer.
+      const beforeEvent = (Number.isFinite(eventTime) ? eventTime : Date.now())
+        - (isUpsert && previousTime === eventTime ? 0 : 1);
+      startSessionReadTracking(targetSessionId, Number.isFinite(previousTime)
+        ? Math.min(previousTime, beforeEvent)
+        : beforeEvent);
     }
 
     setAttentionSessionIds((previous) => {
@@ -855,7 +873,7 @@ export function useProjectsState({
         && event.kind !== 'permission_cancelled'
         && event.kind !== 'websocket_reconnected'
       ) {
-        markSessionAttention(eventSessionId);
+        markSessionAttention(eventSessionId, event.timestamp);
       }
 
       if (event.kind !== 'session_upserted') {
@@ -878,7 +896,7 @@ export function useProjectsState({
       ) {
         setExternalMessageUpdate((prev) => prev + 1);
       } else {
-        markSessionAttention(upsert.sessionId);
+        markSessionAttention(upsert.sessionId, upsert.session.lastActivity, true);
       }
 
       setProjects((previousProjects) => {
