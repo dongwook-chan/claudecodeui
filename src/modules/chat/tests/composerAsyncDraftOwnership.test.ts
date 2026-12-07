@@ -23,6 +23,7 @@ const renderComposer = (steering = false) => {
     resolvePermissionModeForProvider: () => 'default' as const,
     currentProviderModel: 'test', currentProviderEffort: 'medium', isLoading: true,
     canAbortSession: false, tokenBudget: null, supportsSteering: steering,
+    socketReady: true, sendMessageWithAck: async () => 'accepted' as const,
     sendMessage: (frame: unknown) => { sent.push(frame as typeof sent[number]); return true; },
     scrollToBottom() {}, addMessage() {}, setIsUserScrolledUp() {}, setPendingPermissionRequests() {},
   };
