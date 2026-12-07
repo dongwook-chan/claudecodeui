@@ -294,7 +294,7 @@ test('a provider that has to branch to rewind is rewound before the run, not dur
         content: 'a better second prompt',
         options: { permissionMode: 'default', skipPermissions: false },
       }));
-      await settle();
+      for (let attempt = 0; runs.length === 0 && attempt < 100; attempt += 1) await settle();
     } finally {
       sessionsService.rewindSessionForEdit = realRewind;
     }

@@ -34,6 +34,8 @@ const jsonResponse = (body: unknown, status = 200) =>
 const createRequests = (fetchMock: ReturnType<typeof vi.fn>) => fetchMock.mock.calls
   .filter(([url, init]) => String(url) === '/api/providers/sessions' && (init as RequestInit | undefined)?.method === 'POST');
 
+type SentFrame = { type: string; sessionId?: string; content?: string; question?: string };
+
 type RenderArgs = {
   session: ProjectSession | null;
   routeSessionId?: string | null;
@@ -41,8 +43,11 @@ type RenderArgs = {
   supportsSideQuestions?: boolean;
 };
 
-const renderComposer = (initial: RenderArgs) => {
-  const sent: Array<{ type: string; sessionId?: string; content?: string; question?: string }> = [];
+const renderComposer = (
+  initial: RenderArgs,
+  sendStatus: () => Promise<'accepted' | 'unconfirmed'> = async () => 'accepted',
+) => {
+  const sent: SentFrame[] = [];
   const established: string[] = [];
   const messages: Array<{ type: string; content: unknown }> = [];
   const view = renderHook(({ session, routeSessionId, isLoading, supportsSideQuestions }: RenderArgs) =>
@@ -62,7 +67,12 @@ const renderComposer = (initial: RenderArgs) => {
       tokenBudget: null,
       supportsSideQuestions: supportsSideQuestions ?? true,
       isConnected: true,
-      sendMessage: (message) => { sent.push(message as { type: string }); },
+      socketReady: true,
+      sendMessage: (message) => { sent.push(message as SentFrame); },
+      sendMessageWithAck: async (message) => {
+        sent.push(message);
+        return sendStatus();
+      },
       onSessionEstablished: (sessionId) => { established.push(sessionId); },
       scrollToBottom: () => undefined,
       addMessage: (message) => { messages.push(message as { type: string; content: unknown }); },
@@ -201,6 +211,31 @@ test('a chat whose route names the bound session still sends normally', async ()
     chatSends().map((message) => [message.sessionId, message.content]),
     [[ROUTE_SESSION, 'hello']],
   );
+});
+
+test('typing a newer copy of the same draft during a pending receipt preserves it', async () => {
+  let accept!: (status: 'accepted') => void;
+  const pendingReceipt = new Promise<'accepted'>((resolve) => { accept = resolve; });
+  const { view, chatSends } = renderComposer({
+    session: { id: ROUTE_SESSION },
+    routeSessionId: ROUTE_SESSION,
+  }, () => pendingReceipt);
+  await act(async () => { view.result.current.setInput('hello'); });
+
+  let sending!: Promise<void>;
+  await act(async () => {
+    sending = view.result.current.handleSubmit({ preventDefault() {} } as never);
+  });
+  assert.equal(chatSends().length, 1);
+  await act(async () => { view.result.current.setInput(''); });
+  await act(async () => { view.result.current.setInput('hello'); });
+  await act(async () => {
+    accept('accepted');
+    await sending;
+  });
+
+  assert.equal(view.result.current.input, 'hello');
+  assert.equal(readDraftText(ROUTE_SESSION), 'hello');
 });
 
 test('a brand-new chat with no route session still allocates its session', async () => {
