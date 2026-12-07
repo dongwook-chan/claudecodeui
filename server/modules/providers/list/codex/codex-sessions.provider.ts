@@ -6,6 +6,7 @@ import readline from 'node:readline';
 
 import { sessionsDb } from '@/modules/database/index.js';
 import { codexAppServer } from '@/modules/providers/list/codex/codex-app-server.client.js';
+import { createCodexHistoryLookup } from '@/modules/providers/list/codex/codex-history-index.provider.js';
 import type {
   IProviderSessions,
   AnyRecord,
@@ -166,6 +167,17 @@ async function readCodexLiveTurnIds(filePath: string): Promise<string[]> {
   return turns.getLiveTurnIds();
 }
 
+function codexStorageHome(filePath: string): string | null {
+  let directory = path.dirname(filePath);
+  while (path.dirname(directory) !== directory) {
+    if (path.basename(directory) === 'sessions' || path.basename(directory) === 'archived_sessions') {
+      return path.dirname(directory);
+    }
+    directory = path.dirname(directory);
+  }
+  return null;
+}
+
 /** Resolve reference-backed history without requiring the source to remain indexed. */
 async function findCodexHistorySource(filePath: string, threadId: string): Promise<string | null> {
   const indexed = sessionsDb.getSessionByProviderSessionId(threadId);
@@ -179,19 +191,111 @@ async function findCodexHistorySource(filePath: string, threadId: string): Promi
     }
   }
 
-  let directory = path.dirname(filePath);
-  while (path.dirname(directory) !== directory) {
-    if (path.basename(directory) === 'sessions' || path.basename(directory) === 'archived_sessions') {
-      const home = path.dirname(directory);
-      for (const storage of ['sessions', 'archived_sessions']) {
-        const found = await findFileWithSuffix(path.join(home, storage), `-${threadId}.jsonl`, 3);
-        if (found) return found;
-      }
-      break;
-    }
-    directory = path.dirname(directory);
+  const home = codexStorageHome(filePath);
+  if (!home) return null;
+  const supersededPath = sessionsDb.getSupersededTranscriptPath(PROVIDER, threadId);
+  if (supersededPath && codexStorageHome(supersededPath) === home
+    && (await fsp.stat(supersededPath).catch(() => null))?.isFile()) {
+    return supersededPath;
+  }
+  for (const storage of ['sessions', 'archived_sessions']) {
+    const found = await findFileWithSuffix(path.join(home, storage), `-${threadId}.jsonl`, 3);
+    if (found) return found;
   }
   return null;
+}
+
+async function listNativeCodexTranscripts(transcriptPaths: ReadonlySet<string>): Promise<string[]> {
+  const homes = new Set([...transcriptPaths].map(codexStorageHome).filter((home) => home !== null));
+  const paths = await Promise.all([...homes].flatMap((home) => ['sessions', 'archived_sessions'].map(async (storage) => {
+    const root = path.join(home, storage);
+    try {
+      const entries = await fsp.readdir(root, { recursive: true, withFileTypes: true });
+      return entries
+        .filter((entry) => (entry.isFile() || entry.isSymbolicLink()) && entry.name.startsWith('rollout-')
+          && entry.name.endsWith('.jsonl'))
+        .map((entry) => path.join(entry.parentPath, entry.name));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      return [];
+    }
+  })));
+  return paths.flat();
+}
+
+/**
+ * The removal preview uses indexed Codex references. Final deletion checks file
+ * versions and discovers native rollouts that the watcher has not imported yet.
+ * Both follow intermediate transcripts that need not be visible in the UI.
+ */
+export async function findCodexHistoryDependents(
+  transcriptPaths: ReadonlySet<string>,
+  excludedSessionIds: ReadonlySet<string>,
+  verifyFiles = false,
+): Promise<Map<string, Set<string>>> {
+  const dependents = new Map<string, Set<string>>();
+  if (transcriptPaths.size === 0) return dependents;
+
+  const lookup = createCodexHistoryLookup();
+  const sourceByPath = new Map<string, Promise<string | null>>();
+  function readSource(filePath: string): Promise<string | null> {
+    let source = sourceByPath.get(filePath);
+    if (!source) {
+      source = lookup.read(filePath, verifyFiles).then((header) => header?.sourceThreadId
+        ? findCodexHistorySource(filePath, header.sourceThreadId)
+        : null);
+      sourceByPath.set(filePath, source);
+    }
+    return source;
+  }
+
+  async function collectSources(transcriptPath: string, sessionId: string): Promise<void> {
+    let filePath = transcriptPath;
+    const visited = new Set([filePath]);
+    const sources = new Set(transcriptPaths.has(filePath) ? [filePath] : []);
+    while (visited.size < 128) {
+      const source = await readSource(filePath);
+      if (!source) break;
+      filePath = path.resolve(source);
+      if (visited.has(filePath)) break;
+      visited.add(filePath);
+      if (transcriptPaths.has(filePath)) sources.add(filePath);
+    }
+    if (sources.size) {
+      const existing = dependents.get(sessionId);
+      if (existing) sources.forEach((source) => existing.add(source));
+      else dependents.set(sessionId, sources);
+    }
+  }
+
+  const rows = sessionsDb.getHistoryTranscriptPaths(PROVIDER);
+  const candidates = rows.filter((row) => !excludedSessionIds.has(row.session_id));
+  const indexedPaths = new Set(rows.map((row) => path.resolve(row.jsonl_path)));
+  const storagePaths = new Set([...transcriptPaths, ...indexedPaths]);
+  const storageHomes = new Set([...storagePaths].map(codexStorageHome));
+  const nativeFiles = verifyFiles ? await listNativeCodexTranscripts(storagePaths) : lookup.referencedFiles;
+  for (const filePath of new Set(nativeFiles)) {
+    const home = codexStorageHome(filePath);
+    if (home && storageHomes.has(home) && !storagePaths.has(filePath)) {
+      candidates.push({ session_id: '', jsonl_path: filePath });
+    }
+  }
+
+  for (let offset = 0; offset < candidates.length; offset += 32) {
+    await Promise.all(candidates.slice(offset, offset + 32).map(async (row) => {
+      const filePath = path.resolve(row.jsonl_path);
+      let sessionId = row.session_id;
+      if (!sessionId) {
+        const header = await lookup.read(filePath, true);
+        if (!header?.threadId || !header.sourceThreadId
+          || sessionsDb.isProviderSessionSuperseded(header.threadId, PROVIDER)) return;
+        sessionId = sessionsDb.getSessionByProviderSessionId(header.threadId)?.session_id ?? header.threadId;
+        if (excludedSessionIds.has(sessionId)) return;
+      }
+      await collectSources(filePath, sessionId);
+    }));
+  }
+  return dependents;
 }
 
 /**
