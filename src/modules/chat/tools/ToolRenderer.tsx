@@ -13,6 +13,7 @@ import { TodoListContent } from '@/modules/chat/tools/ContentRenderers/TodoListC
 import { TaskListContent } from '@/modules/chat/tools/ContentRenderers/TaskListContent';
 import { TextContent } from '@/modules/chat/tools/ContentRenderers/TextContent';
 import { QuestionAnswerContent } from '@/modules/chat/tools/ContentRenderers/QuestionAnswerContent';
+import { GeneratedImageContent } from '@/modules/chat/tools/ContentRenderers/GeneratedImageContent';
 import { PlanDisplay } from '@/modules/chat/tools/PlanDisplay';
 import { ToolStatusBadge } from '@/modules/chat/tools/ToolStatusBadge';
 import { DiffStatsBadge } from '@/modules/chat/tools/DiffStatsBadge';
@@ -301,6 +302,12 @@ export const ToolRenderer: React.FC<ToolRendererProps> = memo(({
 
       case 'task':
         contentComponent = <TaskListContent content={contentProps.content || ''} />;
+        break;
+
+      case 'generated-image':
+        contentComponent = contentProps.imagePath
+          ? <GeneratedImageContent imagePath={contentProps.imagePath} alt={contentProps.alt || 'Generated image'} />
+          : <TextContent content={contentProps.content || ''} format="plain" />;
         break;
 
       case 'question-answer':

@@ -425,6 +425,7 @@ async function runAntigravity(
           writer.send(createNormalizedMessage({
             id: resultId, kind: 'tool_result', provider: 'antigravity', sessionId: sessionForRows,
             toolId, content: toolResult.content, isError: toolResult.isError || Boolean(error),
+            ...(toolResult.imagePath && { toolUseResult: { imagePath: toolResult.imagePath } }),
           }));
         }
       }

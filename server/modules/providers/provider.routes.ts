@@ -1,5 +1,6 @@
 import express, { type Request, type Response } from 'express';
 
+import { openAntigravityGeneratedImage } from '@/modules/providers/services/antigravity-media.service.js';
 import { providerAuthService } from '@/modules/providers/services/provider-auth.service.js';
 import { claudeSettingsPermissionsService } from '@/modules/providers/services/claude-settings-permissions.service.js';
 import { providerCapabilitiesService } from '@/modules/providers/services/provider-capabilities.service.js';
@@ -1155,6 +1156,17 @@ router.get(
     res.json(createApiSuccessResponse(result));
   }),
 );
+
+/** Serves an image agy generated, so its tool card can show it. */
+router.get('/antigravity/media/:conversationId/:filename', asyncHandler(async (req: Request, res: Response) => {
+  const image = await openAntigravityGeneratedImage(String(req.params.conversationId), String(req.params.filename));
+  if (image.status === 'invalid') throw new AppError('Invalid image path.', { code: 'INVALID_MEDIA_PATH', statusCode: 400 });
+  if (image.status === 'missing') throw new AppError('Image not found.', { code: 'MEDIA_NOT_FOUND', statusCode: 404 });
+  res.setHeader('Content-Type', image.contentType);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  image.stream.on('error', () => { if (!res.headersSent) res.status(500).end(); else res.destroy(); });
+  image.stream.pipe(res);
+}));
 
 router.get('/search/sessions', asyncHandler(async (req: Request, res: Response) => {
   const query = parseSessionSearchQuery(req.query.q);

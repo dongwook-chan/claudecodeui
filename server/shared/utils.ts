@@ -299,7 +299,7 @@ export function normalizeAntigravityToolResult(
   toolName: string,
   rawContent: string,
   status?: string,
-): { content: string; isError: boolean } {
+): { content: string; isError: boolean; imagePath?: string } {
   let content = rawContent.replace(/\r\n/g, '\n').replace(/^(?:(?:Created|Completed) At: [^\n]*\n)+/, '');
   let isError = status === 'ERROR' || status === 'CANCELED' || status === 'failed';
 
@@ -312,6 +312,11 @@ export function normalizeAntigravityToolResult(
     const log = background[2]?.replace(/^file:\/\//, '');
     return { content: `Running in the background as ${taskId}${log ? `\nLog: ${log}` : ''}`, isError: false };
   }
+
+  // generate_image reports where it saved the picture; the card shows it from there.
+  const image = toolName === 'generate_image' && !isError
+    ? /Generated image is saved at (\S+?)\.?\s*$/.exec(content)?.[1] : undefined;
+  if (image) return { content: content.trimEnd(), isError, imagePath: image };
 
   const exit = /^Command exited with code (-?\d+)\.\n*(?:Command output:\n)?/.exec(content);
   if (toolName === 'run_command' && exit) {

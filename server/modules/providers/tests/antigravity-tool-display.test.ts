@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
 import { AntigravitySessionsProvider } from '@/modules/providers/list/antigravity/antigravity-sessions.provider.js';
+import { openAntigravityGeneratedImage } from '@/modules/providers/services/antigravity-media.service.js';
 import { normalizeAntigravityToolCall, normalizeAntigravityToolResult, withAntigravityQuestionAnswers } from '@/shared/index.js';
 
 test('AGY tools with a shared card get that card and the fields it reads', () => {
@@ -95,4 +96,31 @@ test('AGY history reads the full transcript, pairs results by step and keeps sys
     assert.deepEqual((history.messages[5].toolInput as any).answers, { 'Color?': 'blue' });
     assert.equal(history.messages[10].isCompactSummary, true);
   } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test('AGY generate_image results carry the saved picture, served only from its conversation folder', async (context) => {
+  const header = 'Created At: x\nCompleted At: y\n';
+  const saved = '/home/u/.gemini/antigravity-cli/brain/conv-1/blue_circle_1795.jpg';
+  assert.deepEqual(normalizeAntigravityToolResult('generate_image', `${header}Generated image is saved at ${saved}.`),
+    { content: `Generated image is saved at ${saved}.`, isError: false, imagePath: saved });
+
+  const home = await mkdtemp(path.join(os.tmpdir(), 'agy-media-'));
+  context.mock.method(os, 'homedir', () => home);
+  try {
+    const brain = path.join(home, '.gemini', 'antigravity-cli', 'brain');
+    await mkdir(path.join(brain, 'conv-1', 'nested'), { recursive: true });
+    await writeFile(path.join(brain, 'conv-1', 'pic.jpg'), 'jpeg');
+    await writeFile(path.join(brain, 'conv-1', 'notes.md'), 'text');
+    await writeFile(path.join(brain, 'conv-1', 'nested', 'deep.png'), 'png');
+    await symlink(path.join(home, 'outside.png'), path.join(brain, 'conv-1', 'link.png')).catch(() => {});
+    await writeFile(path.join(home, 'outside.png'), 'secret');
+    const found = await openAntigravityGeneratedImage('conv-1', 'pic.jpg');
+    assert.equal(found.status, 'found');
+    if (found.status === 'found') { assert.equal(found.contentType, 'image/jpeg'); found.stream.destroy(); }
+    assert.equal((await openAntigravityGeneratedImage('conv-1', 'notes.md')).status, 'invalid', 'only images');
+    assert.equal((await openAntigravityGeneratedImage('..', 'pic.jpg')).status, 'invalid');
+    assert.equal((await openAntigravityGeneratedImage('conv-1', '..%2Fx.png')).status, 'invalid');
+    assert.equal((await openAntigravityGeneratedImage('conv-1', 'link.png')).status, 'missing', 'a link out of the folder is refused');
+    assert.equal((await openAntigravityGeneratedImage('conv-1', 'none.png')).status, 'missing');
+  } finally { await rm(home, { recursive: true, force: true }); }
 });

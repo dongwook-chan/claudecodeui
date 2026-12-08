@@ -792,3 +792,39 @@ test('review-6 regression: history metadata cannot index a partial-only transcri
     });
   } finally { restore(); await rm(root, { recursive: true, force: true }); }
 });
+
+test('AGY titles replace names cut from the first prompt but never a rename', { concurrency: false }, async () => {
+  const tempRoot = await mkdtemp(path.join(os.tmpdir(), 'antigravity-titles-'));
+  const workspacePath = path.join(tempRoot, 'workspace');
+  const restoreHomeDir = patchHomeDir(tempRoot);
+  try {
+    await mkdir(workspacePath, { recursive: true });
+    const annotations = path.join(tempRoot, '.gemini', 'antigravity-cli', 'annotations');
+    await mkdir(annotations, { recursive: true });
+    const history: string[] = [];
+    for (const id of ['agy-new', 'agy-app', 'agy-renamed']) {
+      await writeAntigravityTranscript(tempRoot, id);
+      history.push(JSON.stringify({ display: 'Fix Antigravity history please', workspace: workspacePath, conversationId: id }));
+    }
+    await writeFile(path.join(tempRoot, '.gemini', 'antigravity-cli', 'history.jsonl'), `${history.join('\n')}\n`);
+    // Text format escapes: a quote, a backslash and UTF-8 written as octal bytes.
+    await writeFile(path.join(annotations, 'agy-new.pbtxt'), 'title:"Fix \\"History\\" \\\\ \\320\\237\\321\\200\\320\\270"\n');
+    await writeFile(path.join(annotations, 'agy-app.pbtxt'), 'title:"History Repair"\n');
+    await writeFile(path.join(annotations, 'agy-renamed.pbtxt'), 'title:"History Repair"\n');
+
+    await withIsolatedDatabase(async () => {
+      sessionsDb.createAppSession('app-row', 'antigravity', workspacePath, 'Fix Antigravity history please');
+      sessionsDb.assignProviderSessionId('app-row', 'agy-app');
+      sessionsDb.createSession('agy-renamed', 'antigravity', workspacePath, 'My own name');
+      await new AntigravitySessionSynchronizer().synchronize();
+
+      assert.equal(sessionsDb.getSessionById('agy-new')?.custom_name, 'Fix "History" \\ При');
+      const app = sessionsDb.getSessionByProviderSessionId('agy-app');
+      assert.equal(app?.custom_name, 'History Repair');
+      assert.equal(sessionsDb.getSessionById('agy-renamed')?.custom_name, 'My own name');
+    });
+  } finally {
+    restoreHomeDir();
+    await rm(tempRoot, { recursive: true, force: true });
+  }
+});

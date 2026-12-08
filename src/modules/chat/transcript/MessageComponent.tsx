@@ -420,8 +420,7 @@ const MessageComponent = memo(({ message, prevMessage, createDiff, onFileOpen, s
               <Reasoning defaultOpen={isExporting}>
                 <ReasoningTrigger />
                 <ReasoningContent>
-                  {/* Muted, so an opened thought does not read like the reply itself. */}
-                  <Markdown className="prose prose-sm prose-gray max-w-none font-serif opacity-70 dark:prose-invert">
+                  <Markdown className="prose prose-sm prose-gray max-w-none font-serif dark:prose-invert">
                     {message.content}
                   </Markdown>
                   {!isExporting && (

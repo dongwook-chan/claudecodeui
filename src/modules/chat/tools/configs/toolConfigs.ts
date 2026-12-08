@@ -35,7 +35,7 @@ export type ToolDisplayConfig = {
     title?: string | ((result: any) => string);
     defaultOpen?: boolean;
     // Special result handlers
-    contentType?: 'markdown' | 'file-list' | 'todo-list' | 'text' | 'success-message' | 'task' | 'question-answer';
+    contentType?: 'markdown' | 'file-list' | 'todo-list' | 'text' | 'success-message' | 'task' | 'question-answer' | 'generated-image';
     getMessage?: (result: any) => string;
     getContentProps?: (result: any) => any;
   };
@@ -840,12 +840,16 @@ export const TOOL_CONFIGS: Record<string, ToolDisplayConfig> = {
         content: [input.Prompt, input.AspectRatio ? `*${input.AspectRatio}*` : ''].filter(Boolean).join('\n\n')
       })
     },
+    // The picture is what the call was for, so it shows without a click.
     result: {
       type: 'collapsible',
       title: 'Generated image',
-      defaultOpen: false,
-      contentType: 'text',
-      getContentProps: (result) => ({ content: String(result?.content || ''), format: 'plain' })
+      defaultOpen: true,
+      contentType: 'generated-image',
+      getContentProps: (result) => ({
+        imagePath: typeof result?.toolUseResult?.imagePath === 'string' ? result.toolUseResult.imagePath : '',
+        content: String(result?.content || ''),
+      })
     }
   },
 

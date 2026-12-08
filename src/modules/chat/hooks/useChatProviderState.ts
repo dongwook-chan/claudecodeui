@@ -1053,7 +1053,11 @@ export function useChatProviderState({
   // has not recorded comes from the project's latest session.
   const storedModel = sessionModel ?? projectModel ?? providerModels[provider];
   const modelOption = getModelOption(provider, storedModel);
-  const currentProviderModel = modelOption?.value ?? storedModel;
+  // A session can carry an Antigravity model the account no longer lists (one
+  // recorded from the offline catalog); the CLI then runs its default, so show that.
+  const antigravityCatalog = provider === 'antigravity' ? providerModelCatalog.antigravity : undefined;
+  const unlistedFallback = !modelOption && antigravityCatalog?.OPTIONS.length ? antigravityCatalog.DEFAULT : null;
+  const currentProviderModel = modelOption?.value ?? unlistedFallback ?? storedModel;
   const variantEffort = storedVariantEffort(modelOption, storedModel);
   const sessionVariantEffort = sessionModel ? variantEffort : undefined;
   const inheritedEffort = !sessionModel && projectModel && variantEffort

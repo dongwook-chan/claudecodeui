@@ -298,6 +298,7 @@ function normalizeAntigravityHistoryStep(
       toolId: pendingTool?.message.toolId ?? baseId,
       content: result.content,
       isError: result.isError || type === 'ERROR_MESSAGE',
+      ...(result.imagePath && { toolUseResult: { imagePath: result.imagePath } }),
     })];
   }
 
