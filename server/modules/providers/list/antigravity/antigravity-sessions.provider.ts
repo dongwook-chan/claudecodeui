@@ -173,10 +173,24 @@ function parseAntigravityTimestamp(value: unknown): string | undefined {
   return Number.isNaN(date.getTime()) ? undefined : date.toISOString();
 }
 
-/** Turns AGY's injected `<SYSTEM_MESSAGE>` (a finished background task or a notice) into one line. */
-function summarizeAntigravitySystemMessage(content: string): { summary: string; status: 'completed' | 'failed' } | null {
+/**
+ * A subagent agy launched in this conversation. `invoke_subagent` returns as
+ * soon as the agent starts; its report arrives later as a system message sent
+ * by the subagent's conversation id, and is folded into the launch card.
+ */
+type AntigravitySubagent = { call: NormalizedMessage; result: NormalizedMessage };
+
+/** Reads who sent agy's injected `<SYSTEM_MESSAGE>` and what it says. */
+function readAntigravitySystemMessage(content: string): { sender: string | undefined; message: string } {
   const body = /<SYSTEM_MESSAGE>\s*([\s\S]*?)\s*<\/SYSTEM_MESSAGE>/.exec(content)?.[1] ?? content;
-  const message = /\bcontent=([\s\S]*)$/.exec(body)?.[1]?.trim() ?? body.trim();
+  return {
+    sender: /\bsender=(\S+)/.exec(body)?.[1],
+    message: /\bcontent=([\s\S]*)$/.exec(body)?.[1]?.trim() ?? body.trim(),
+  };
+}
+
+/** Turns AGY's injected `<SYSTEM_MESSAGE>` (a finished background task or a notice) into one line. */
+function summarizeAntigravitySystemMessage(message: string): { summary: string; status: 'completed' | 'failed' } | null {
   const task = /^Task id "(?:[^"]*\/)?([^"/]+)" (finished|was canceled) with result:\s*([\s\S]*)$/.exec(message);
   if (task) {
     if (task[2] === 'was canceled') return { summary: `Background task ${task[1]} was canceled`, status: 'failed' };
@@ -196,6 +210,7 @@ function summarizeAntigravitySystemMessage(content: string): { summary: string; 
 /** Maps one AGY JSONL step into zero or more shared history messages. */
 function normalizeAntigravityHistoryStep(
   rawStep: unknown, sessionId: string | null, pendingTools: PendingAntigravityTool[], source: 'native' | 'serialized',
+  subagents: Map<string, AntigravitySubagent>,
 ): NormalizedMessage[] {
   const raw = readObjectRecord(rawStep);
   if (!raw) {
@@ -287,6 +302,25 @@ function normalizeAntigravityHistoryStep(
     if (pendingTool?.nativeToolName === 'ask_question' && !result.isError) {
       pendingTool.message.toolInput = withAntigravityQuestionAnswers(pendingTool.message.toolInput, result.content);
     }
+    const subagentId = pendingTool?.nativeToolName === 'invoke_subagent' && !result.isError
+      ? /"conversationId":\s*"([^"]+)"/.exec(result.content)?.[1] : undefined;
+    if (pendingTool && subagentId) {
+      // The launch acknowledgement is not the agent's answer; the card runs until it reports.
+      const input = readObjectRecord(pendingTool.message.toolInput);
+      pendingTool.message.subagent = {
+        id: subagentId,
+        type: readOptionalString(input?.subagent_type),
+        name: readOptionalString(input?.description),
+        status: 'running',
+      };
+      const launch = createNormalizedMessage({
+        id: baseId, sessionId, timestamp, provider: PROVIDER, kind: 'tool_result', role: 'assistant',
+        toolName: pendingTool.toolName, toolId: pendingTool.message.toolId, content: '', isError: false,
+        toolUseResult: { isAsync: true },
+      });
+      subagents.set(subagentId, { call: pendingTool.message, result: launch });
+      return [launch];
+    }
     return [createNormalizedMessage({
       id: baseId,
       sessionId,
@@ -322,7 +356,20 @@ function normalizeAntigravityHistoryStep(
   }
 
   if (stepSource === 'SYSTEM' && type === 'SYSTEM_MESSAGE' && content?.trim()) {
-    const notice = summarizeAntigravitySystemMessage(content);
+    const { sender, message } = readAntigravitySystemMessage(content);
+    const subagent = sender ? subagents.get(sender) : undefined;
+    if (subagent?.call.subagent) {
+      // The report goes into the launch card; a later report replaces an earlier one.
+      subagent.call.subagent = { ...subagent.call.subagent, status: 'completed' };
+      subagent.result.content = message;
+      return [];
+    }
+    if (/subagents and background tasks have been stopped due to/.test(message)) {
+      for (const { call } of subagents.values()) {
+        if (call.subagent?.status === 'running') call.subagent = { ...call.subagent, status: 'stopped' };
+      }
+    }
+    const notice = summarizeAntigravitySystemMessage(message);
     return notice ? [createNormalizedMessage({
       id: baseId, sessionId, timestamp, provider: PROVIDER, kind: 'task_notification', ...notice,
     })] : [];
@@ -416,6 +463,7 @@ export class AntigravitySessionsProvider implements IProviderSessions {
 
     const normalized: NormalizedMessage[] = [];
     const pendingTools: PendingAntigravityTool[] = [];
+    const subagents = new Map<string, AntigravitySubagent>();
     let lastTranscriptStepIndex = -1;
     try {
       const transcript = await readAntigravityTranscript(transcriptPath);
@@ -448,7 +496,7 @@ export class AntigravitySessionsProvider implements IProviderSessions {
             );
             if (restored !== null) raw.content = restored;
           }
-          normalized.push(...normalizeAntigravityHistoryStep(raw ?? step, sessionId, pendingTools, transcript.source));
+          normalized.push(...normalizeAntigravityHistoryStep(raw ?? step, sessionId, pendingTools, transcript.source, subagents));
         } catch {
           // A live transcript can end with a partially written JSONL record.
           // Preserve every complete entry instead of hiding the whole history.

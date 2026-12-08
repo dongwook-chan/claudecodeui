@@ -422,10 +422,13 @@ async function runAntigravity(
         if (tool && done && !completedToolSteps.has(toolKey)) {
           completedToolSteps.add(toolKey);
           const toolResult = normalizeAntigravityToolResult(nativeName, output, error ? 'failed' : undefined);
+          // invoke_subagent returns once the agent starts; its report comes in a later turn.
+          const launchedSubagent = nativeName === 'invoke_subagent' && !toolResult.isError && !error;
           writer.send(createNormalizedMessage({
             id: resultId, kind: 'tool_result', provider: 'antigravity', sessionId: sessionForRows,
-            toolId, content: toolResult.content, isError: toolResult.isError || Boolean(error),
+            toolId, content: launchedSubagent ? '' : toolResult.content, isError: toolResult.isError || Boolean(error),
             ...(toolResult.imagePath && { toolUseResult: { imagePath: toolResult.imagePath } }),
+            ...(launchedSubagent && { toolUseResult: { isAsync: true } }),
           }));
         }
       }

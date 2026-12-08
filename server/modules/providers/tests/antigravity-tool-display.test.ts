@@ -124,3 +124,31 @@ test('AGY generate_image results carry the saved picture, served only from its c
     assert.equal((await openAntigravityGeneratedImage('conv-1', 'none.png')).status, 'missing');
   } finally { await rm(home, { recursive: true, force: true }); }
 });
+
+test('AGY subagents run until they report, then the report becomes the card result', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'agy-subagents-'));
+  try {
+    const launch = (id: string) => `Created At: x\nCompleted At: y\nCreated the following subagent:\n{\n  "conversationId":  "${id}"\n}\nThe subagent is running.`;
+    const message = (sender: string, text: string) => `<SYSTEM_MESSAGE>\n[Message] timestamp=t sender=${sender} priority=HIGH content=${text}\n</SYSTEM_MESSAGE>`;
+    const call = (prompt: string) => ({ name: 'invoke_subagent', args: { Prompt: prompt, Role: 'Portrait Illustrator', TypeName: 'image-generator' } });
+    const steps = [
+      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'Draw me' },
+      { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', tool_calls: [call('first'), call('second')] },
+      { step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: launch('sub-a') },
+      { step_index: 3, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: launch('sub-b') },
+      { step_index: 4, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', content: message('sub-a', 'Generated image saved at: /b/pic.jpg') },
+      { step_index: 5, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', content: message('system', '[Notice] All your subagents and background tasks have been stopped due to server restart.') },
+    ];
+    await writeFile(path.join(root, 'transcript_full.jsonl'), steps.map((step) => JSON.stringify(step)).join('\n'));
+    const history = await new AntigravitySessionsProvider().fetchHistory('app', { transcriptPath: path.join(root, 'transcript_full.jsonl') });
+    const cards = history.messages.filter((m) => m.kind === 'tool_use');
+    const results = history.messages.filter((m) => m.kind === 'tool_result');
+    assert.deepEqual(cards.map((m) => [m.toolName, m.subagent?.id, m.subagent?.status, m.subagent?.type, m.subagent?.name]), [
+      ['Agent', 'sub-a', 'completed', 'image-generator', 'Portrait Illustrator'],
+      ['Agent', 'sub-b', 'stopped', 'image-generator', 'Portrait Illustrator'],
+    ]);
+    assert.deepEqual(results.map((m) => m.content), ['Generated image saved at: /b/pic.jpg', '']);
+    assert.ok(results.every((m) => (m.toolUseResult as any)?.isAsync === true));
+    assert.equal(history.messages.some((m) => m.kind === 'task_notification'), false, 'the report is folded into its card');
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
