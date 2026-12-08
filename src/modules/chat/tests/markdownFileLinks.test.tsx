@@ -77,3 +77,14 @@ test('external URLs keep their browser navigation and encoding', () => {
   assert.equal(openFileInEditor.mock.calls.length, 0);
   assert.equal(openDirectory.mock.calls.length, 0);
 });
+
+// Antigravity links files as file:// URLs, often with only the file name as text.
+test.each([
+  ['file:///home/u/.gemini/antigravity-cli/brain/c1/pic_17.jpg', '/home/u/.gemini/antigravity-cli/brain/c1/pic_17.jpg', null],
+  ['file:///home/u/%D0%B7%D0%B0%D0%BC%D0%B5%D1%82%D0%BA%D0%B8.md:5', '/home/u/заметки.md', 5],
+  ['file:///C:/work/notes.md', 'C:/work/notes.md', null],
+])('opens the file URL %s as a local path', (href, expected, line) => {
+  const { getByRole } = render(<Markdown>{`[pic_17.jpg](${href})`}</Markdown>);
+  fireEvent.click(getByRole('link'));
+  assert.deepEqual(openFileInEditor.mock.calls, [[expected, line]]);
+});
