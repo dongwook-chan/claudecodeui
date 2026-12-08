@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 
 import type { AnyRecord, NormalizedMessage, ProviderPermissionDecision } from '@/shared/index.js';
-import { parseAntigravityModelVariant, readObjectRecord } from '@/shared/index.js';
+import { normalizeAntigravityToolCall, parseAntigravityModelVariant, readObjectRecord } from '@/shared/index.js';
 
 type PermissionOutcome = 'allow_once' | 'reject_once' | 'timeout';
 
@@ -10,7 +10,7 @@ type PendingPermission = {
   sessionId: string;
   toolName: string;
   input: unknown;
-  context: { onceOnly: true };
+  context: AnyRecord;
   receivedAt: Date;
   answer(decision: ProviderPermissionDecision): void;
 };
@@ -38,6 +38,20 @@ const APPROVAL_TIMEOUT_MS = 120_000;
 
 /** The runtime may use protected stream-json if ACP is unavailable before submission. */
 export class AntigravityAcpUnavailable extends Error {}
+
+/** A tool's text result: ACP content blocks, a command's `rawOutput.output`, or a plain string. */
+function readAcpToolOutput(update: AnyRecord): string {
+  const blocks = Array.isArray(update.content) ? update.content : [];
+  const text = blocks.flatMap((entry: unknown) => {
+    const inner = readObjectRecord(readObjectRecord(entry)?.content);
+    return inner?.type === 'text' && typeof inner.text === 'string' ? [inner.text] : [];
+  }).join('\n');
+  if (text) return text;
+  const raw = update.rawOutput;
+  if (typeof raw === 'string') return raw;
+  const output = readObjectRecord(raw)?.output;
+  return typeof output === 'string' ? output : '';
+}
 
 /** Tracks live approvals for the Antigravity runtime's chat permission gateway. */
 export class AntigravityAcpPermissions {
@@ -67,7 +81,9 @@ export class AntigravityAcpTurn {
   private nextId = 0;
   private readonly requests = new Map<number, { resolve(result: AnyRecord): void; reject(error: Error): void }>();
   private readonly permissions = new Map<string | number, (outcome?: PermissionOutcome) => void>();
-  private readonly tools = new Map<string, { index: number; name?: string; input?: unknown }>();
+  private readonly tools = new Map<string, { name?: string; input?: unknown }>();
+  /** `ask_question` answers by tool call, in AGY's own `A1: label` result format. */
+  private readonly questionAnswers = new Map<string, string>();
   private sessionId: string | null = null;
   private acceptsUpdates = false;
   private promptSubmitted = false;
@@ -105,6 +121,8 @@ export class AntigravityAcpTurn {
       } else if (typeof id === 'number' || typeof id === 'string') {
         if (message.method === 'session/request_permission') {
           this.askPermission(id, params);
+        } else if (message.method === 'elicitation/create') {
+          this.askQuestion(id, params);
         } else {
           this.rejectRequest(id);
         }
@@ -144,8 +162,11 @@ export class AntigravityAcpTurn {
     }
 
     const requestId = `antigravity-${randomUUID()}`;
-    const toolName = typeof tool.name === 'string' ? tool.name : 'Antigravity Tool';
-    const input = tool.rawInput ?? tool.args ?? { title: tool.title };
+    // The request names the same tool its card does, with the fields that card reads.
+    const { toolName, toolInput: input } = normalizeAntigravityToolCall(
+      typeof tool.name === 'string' ? tool.name : 'Antigravity Tool',
+      tool.rawInput ?? tool.args ?? { title: tool.title }, 'native',
+    );
     const context = { onceOnly: true } as const;
     const settle = (outcome?: PermissionOutcome) => {
       clearTimeout(timer);
@@ -171,14 +192,88 @@ export class AntigravityAcpTurn {
     this.options.onPermission({ kind: 'permission_request', requestId, toolName, input, context });
   }
 
+  /**
+   * AGY asks `ask_question` through an ACP form: `qN` holds the choice (an
+   * option const, or a list of them for multi-select) and `qN_other` a typed
+   * answer. The chat's question panel answers with picked labels per question.
+   */
+  private askQuestion(id: string | number, params: AnyRecord | null): void {
+    if (this.permissions.has(id)) return;
+    const properties = readObjectRecord(readObjectRecord(params?.requestedSchema)?.properties);
+    const toolCallId = typeof params?.toolCallId === 'string' ? params.toolCallId : null;
+    const reply = (result: AnyRecord) => this.send({ id, result });
+    const fields = Object.entries(properties ?? {}).flatMap(([key, value]) => {
+      const field = readObjectRecord(value);
+      if (!/^q\d+$/.test(key) || typeof field?.title !== 'string') return [];
+      const multiSelect = field.type === 'array';
+      const choices = multiSelect ? readObjectRecord(field.items)?.anyOf : field.oneOf;
+      const options = (Array.isArray(choices) ? choices : []).flatMap((entry: unknown) => {
+        const option = readObjectRecord(entry);
+        return typeof option?.const === 'string' && typeof option.title === 'string'
+          ? [{ value: option.const, label: option.title }] : [];
+      });
+      return [{ key, question: field.title, multiSelect, options, other: Boolean(properties?.[`${key}_other`]) }];
+    });
+    if (!this.acceptsUpdates || params?.sessionId !== this.sessionId || params?.mode !== 'form' || !fields.length) {
+      reply({ action: 'cancel' });
+      return;
+    }
+
+    const requestId = `antigravity-${randomUUID()}`;
+    const input = { questions: fields.map(({ question, multiSelect, options, other }) => ({
+      question, header: '', multiSelect, custom: other, options: options.map(({ label }) => ({ label, description: '' })),
+    })) };
+    const settle = (outcome?: PermissionOutcome, picked?: unknown) => {
+      this.permissions.delete(id);
+      this.options.permissions.remove(requestId);
+      this.options.onPermission({ kind: outcome ? 'permission_resolved' : 'permission_cancelled', requestId });
+      if (outcome !== 'allow_once' || !Array.isArray(picked)) {
+        reply({ action: outcome === 'reject_once' ? 'decline' : 'cancel' });
+        return;
+      }
+      const content: AnyRecord = {};
+      const lines: string[] = [];
+      fields.forEach((field, index) => {
+        const labels = Array.isArray(picked[index]) ? picked[index].filter((label: unknown) => typeof label === 'string') : [];
+        const chosen = field.options.filter(({ label }) => labels.includes(label));
+        const typed = labels.filter((label: string) => !field.options.some((option) => option.label === label)).join(', ');
+        if (field.multiSelect) {
+          if (chosen.length) content[field.key] = chosen.map(({ value }) => value);
+        } else if (chosen[0]) content[field.key] = chosen[0].value;
+        if (typed && field.other) content[`${field.key}_other`] = typed;
+        const answer = [...chosen.map(({ label }) => label), ...(typed ? [typed] : [])].join(', ');
+        if (answer) lines.push(`A${index + 1}: ${answer}`);
+      });
+      if (toolCallId) this.questionAnswers.set(toolCallId, lines.join('\n'));
+      reply({ action: 'accept', content });
+    };
+    // A question waits for the user like Claude's interactive tools: no timeout.
+    this.permissions.set(id, settle);
+    this.options.permissions.add({
+      requestId, sessionId: this.options.appSessionId, toolName: 'AskUserQuestion', input,
+      context: { answerFormat: 'label-lists' }, receivedAt: new Date(),
+      answer: (decision) => {
+        const answers = readObjectRecord(decision.updatedInput)?.answers;
+        settle(decision.allow === true ? 'allow_once' : 'reject_once', answers);
+      },
+    });
+    this.options.onPermission({
+      kind: 'permission_request', requestId, toolName: 'AskUserQuestion', input, context: { answerFormat: 'label-lists' },
+    });
+  }
+
   private handleUpdate(update: AnyRecord | null): void {
     if (!update) return;
     const content = readObjectRecord(update.content);
     if (update.sessionUpdate === 'agent_message_chunk' && content?.type === 'text') {
       this.options.onEvent({ event: 'step_update', step_update: { step_type: 'agent_response', text_delta: content.text } });
+    } else if (update.sessionUpdate === 'agent_thought_chunk' && content?.type === 'text') {
+      this.options.onEvent({ event: 'step_update', step_update: { step_type: 'thinking', text_delta: content.text } });
+    } else if (update.sessionUpdate === 'usage_update' && typeof update.used === 'number' && typeof update.size === 'number') {
+      this.options.onEvent({ event: 'context_usage', used: update.used, size: update.size });
     } else if ((update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update')
       && typeof update.toolCallId === 'string') {
-      const tool = this.tools.get(update.toolCallId) ?? { index: this.tools.size };
+      const tool = this.tools.get(update.toolCallId) ?? {};
       if (typeof update.name === 'string' && update.name) tool.name = update.name;
       const input = update.rawInput ?? update.args;
       if (input !== undefined) tool.input = input;
@@ -187,12 +282,12 @@ export class AntigravityAcpTurn {
       // ACP can announce a tool before its arguments arrive. Let the common
       // tool renderer see the arguments before it deduplicates the first row.
       if (!completed && (!tool.name || tool.input === undefined)) return;
+      const output = this.questionAnswers.get(update.toolCallId) ?? readAcpToolOutput(update);
       this.options.onEvent({ event: 'step_update', step_update: {
-        step_type: 'tool', step_index: tool.index, state: completed ? 'DONE' : 'ACTIVE',
+        step_type: 'tool', tool_call_id: update.toolCallId, state: completed ? 'DONE' : 'ACTIVE',
         tool_info: {
-          name: tool.name ?? update.title, parameters: tool.input,
-          output: typeof update.rawOutput === 'string' ? update.rawOutput : JSON.stringify(update.rawOutput),
-          error: update.status === 'failed' ? {} : undefined,
+          name: tool.name ?? update.title, parameters: tool.input, output,
+          error: update.status === 'failed' ? { message: output } : undefined,
         },
       } });
     }
@@ -228,11 +323,16 @@ export class AntigravityAcpTurn {
     const modelConfig = config.find((option) => option?.category === 'model');
     const model = this.options.model;
     const variant = model && !choices(modelConfig).includes(model) ? parseAntigravityModelVariant(model) : null;
-    const selectedModel = variant?.family ?? model;
+    // A model the account no longer offers (one recorded from an old catalog)
+    // keeps the session's current model, which is the one the picker shows.
+    const offered = (value: string | undefined) => value !== undefined && choices(modelConfig).includes(value);
+    const selectedModel = offered(variant?.family ?? model) ? variant?.family ?? model : undefined;
     const updatedConfig = await select(modelConfig, selectedModel);
     const effortConfig = (updatedConfig.length ? updatedConfig : config).find((option) => option?.id === 'thought_level');
     // Selecting a model can reset thinking even if the previous level matched.
-    await select(effortConfig, this.options.effort ?? variant?.level, Boolean(selectedModel && selectedModel !== modelConfig?.currentValue));
+    // `default` keeps the family's own thinking level, even for a recorded variant ID.
+    const level = this.options.effort === 'default' ? undefined : this.options.effort ?? variant?.level;
+    await select(effortConfig, level, Boolean(selectedModel && selectedModel !== modelConfig?.currentValue));
     // An older CLI may not offer every mode; fall back to stream-json instead of running in the wrong one.
     const modes = readObjectRecord(session.modes);
     const available = Array.isArray(modes?.availableModes)
@@ -254,7 +354,9 @@ export class AntigravityAcpTurn {
   }
 
   private async run(): Promise<void> {
-    const init = await this.request('initialize', { protocolVersion: 1, clientCapabilities: {} });
+    // Declaring form elicitation lets `ask_question` wait for the chat's answer
+    // instead of ending the turn with the question unanswered.
+    const init = await this.request('initialize', { protocolVersion: 1, clientCapabilities: { elicitation: { form: {} } } });
     if (this.stopped) return;
     if (init.protocolVersion !== 1) throw new AntigravityAcpUnavailable('Antigravity ACP protocol version 1 is required.');
     const capabilities = readObjectRecord(init.agentCapabilities);
