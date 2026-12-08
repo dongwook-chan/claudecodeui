@@ -30,7 +30,11 @@ test('Antigravity discovers workspace and CLI user skills and installs into the 
       await mkdir(path.join(root, 'example'), { recursive: true });
       await writeFile(path.join(root, 'example', 'SKILL.md'), content);
     }
-    const skills = await providerSkillsService.listProviderSkills('antigravity', { workspacePath });
+    const listed = await providerSkillsService.listProviderSkills('antigravity', { workspacePath });
+    // agy's own commands follow the skills on disk and go to the CLI as typed text.
+    const builtIn = listed.filter((skill) => skill.scope === 'system');
+    assert.ok(['/goal', '/compact', '/plan'].every((command) => builtIn.some((skill) => skill.command === command)));
+    const skills = listed.filter((skill) => skill.scope !== 'system');
     assert.deepEqual(skills.map((skill) => skill.scope).sort(), ['project', 'user']);
     assert.ok(skills.every((skill) => skill.command === '/example'));
     const [installed] = await providerSkillsService.addProviderSkills('antigravity', {
@@ -68,7 +72,8 @@ test('AGY uses native enabled plugin discovery without managing plugin files', a
       await chmod(cli, 0o755);
     }
     process.env.AGY_CLI_PATH = cli;
-    const skills = await providerSkillsService.listProviderSkills('antigravity', { workspacePath: root });
+    const skills = (await providerSkillsService.listProviderSkills('antigravity', { workspacePath: root }))
+      .filter((skill) => skill.scope !== 'system');
     assert.equal(skills.length, 1);
     assert.equal(skills[0].scope, 'plugin');
     assert.equal(skills[0].pluginName, 'enabled');

@@ -339,9 +339,11 @@ function pruneRealtimeSupersededByServer(
 
   const serverIds = new Set(serverMessages.map((message) => message.id));
   const reconciledRealtimeMessages = removeOptimisticUserEchoes(serverMessages, realtimeMessages);
-  const persistedCopies = countPersistedCopiesWithoutLiveIds(serverMessages, reconciledRealtimeMessages);
+  // Counted on first need: most refreshes have no live row without a persisted id.
+  let persistedCopies: Map<string, number> | null = null;
   const supersededToolIds = new Set<string>();
   const takePersistedCopy = (key: string) => {
+    persistedCopies ??= countPersistedCopiesWithoutLiveIds(serverMessages, reconciledRealtimeMessages);
     const count = persistedCopies.get(key) ?? 0;
     if (count > 0) persistedCopies.set(key, count - 1);
     return count > 0;

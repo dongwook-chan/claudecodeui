@@ -177,14 +177,18 @@ function parseAntigravityTimestamp(value: unknown): string | undefined {
 function summarizeAntigravitySystemMessage(content: string): { summary: string; status: 'completed' | 'failed' } | null {
   const body = /<SYSTEM_MESSAGE>\s*([\s\S]*?)\s*<\/SYSTEM_MESSAGE>/.exec(content)?.[1] ?? content;
   const message = /\bcontent=([\s\S]*)$/.exec(body)?.[1]?.trim() ?? body.trim();
-  const task = /^Task id "(?:[^"]*\/)?([^"/]+)" finished with result:\s*([\s\S]*)$/.exec(message);
+  const task = /^Task id "(?:[^"]*\/)?([^"/]+)" (finished|was canceled) with result:\s*([\s\S]*)$/.exec(message);
   if (task) {
-    const exit = /Command exited with code (-?\d+)/.exec(task[2])?.[1];
+    if (task[2] === 'was canceled') return { summary: `Background task ${task[1]} was canceled`, status: 'failed' };
+    const exit = /Command exited with code (-?\d+)/.exec(task[3])?.[1];
     return {
       summary: `Background task ${task[1]} finished${exit === undefined ? '' : ` with exit code ${exit}`}`,
       status: exit === undefined || exit === '0' ? 'completed' : 'failed',
     };
   }
+  // agy tells the model this whenever its process starts or a turn is stopped.
+  // Every chat turn starts a new process, so for the reader it is only noise.
+  if (/subagents and background tasks have been stopped due to/.test(message)) return null;
   const line = message.replace(/^\[[A-Za-z]+\]\s*/, '').split('\n')[0]?.trim();
   return line ? { summary: line.length > 240 ? `${line.slice(0, 240)}…` : line, status: 'completed' } : null;
 }

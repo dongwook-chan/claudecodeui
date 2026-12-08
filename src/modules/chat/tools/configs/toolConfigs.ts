@@ -99,6 +99,13 @@ function shortTaskId(value: unknown): string {
 const UNIFIED_TOOL_LABELS: Record<string, string> = {
   TodoWrite: 'Checklist',
   update_steps: 'Checklist',
+  // Antigravity's own tools, named for what they do rather than their API names.
+  manage_task: 'Task',
+  schedule: 'Timer',
+  manage_subagents: 'Subagents',
+  send_message: 'Message',
+  generate_image: 'Image',
+  swarm: 'Swarm',
   TodoRead: 'Checklist',
   AskUserQuestion: 'Question',
 };
@@ -813,7 +820,7 @@ export const TOOL_CONFIGS: Record<string, ToolDisplayConfig> = {
   send_message: {
     input: {
       type: 'collapsible',
-      title: (input) => `Message${input.Recipient ? ` to ${shortTaskId(input.Recipient)}` : ''}`,
+      title: (input) => (input.Recipient ? `to ${shortTaskId(input.Recipient)}` : 'to agent'),
       defaultOpen: false,
       contentType: 'markdown',
       getContentProps: (input) => ({ content: String(input.Message || '') })
@@ -826,7 +833,7 @@ export const TOOL_CONFIGS: Record<string, ToolDisplayConfig> = {
   generate_image: {
     input: {
       type: 'collapsible',
-      title: (input) => `Image${input.ImageName ? `: ${input.ImageName}` : ''}`,
+      title: (input) => String(input.ImageName || 'Generated image'),
       defaultOpen: false,
       contentType: 'markdown',
       getContentProps: (input) => ({

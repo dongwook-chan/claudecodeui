@@ -3,6 +3,8 @@ import { randomUUID } from 'node:crypto';
 import type { AnyRecord, NormalizedMessage, ProviderPermissionDecision } from '@/shared/index.js';
 import { normalizeAntigravityToolCall, parseAntigravityModelVariant, readObjectRecord } from '@/shared/index.js';
 
+import { rememberAntigravityCommands } from './antigravity-skills.provider.js';
+
 type PermissionOutcome = 'allow_once' | 'reject_once' | 'timeout';
 
 type PendingPermission = {
@@ -269,6 +271,8 @@ export class AntigravityAcpTurn {
       this.options.onEvent({ event: 'step_update', step_update: { step_type: 'agent_response', text_delta: content.text } });
     } else if (update.sessionUpdate === 'agent_thought_chunk' && content?.type === 'text') {
       this.options.onEvent({ event: 'step_update', step_update: { step_type: 'thinking', text_delta: content.text } });
+    } else if (update.sessionUpdate === 'available_commands_update') {
+      rememberAntigravityCommands(update.availableCommands);
     } else if (update.sessionUpdate === 'usage_update' && typeof update.used === 'number' && typeof update.size === 'number') {
       this.options.onEvent({ event: 'context_usage', used: update.used, size: update.size });
     } else if ((update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update')

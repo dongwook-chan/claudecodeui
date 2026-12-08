@@ -70,6 +70,8 @@ test('AGY history reads the full transcript, pairs results by step and keeps sys
         content: 'Created At: x\nCompleted At: y\nEncountered error in step execution: file does not exist' },
       { step_index: 7, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', content: '<SYSTEM_MESSAGE>\n[Message] timestamp=t sender=conv/task-8 '
         + 'priority=HIGH content=Task id "conv/task-8" finished with result:\nCommand exited with code 0.\n</SYSTEM_MESSAGE>' },
+      { step_index: 7.5, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', content: '<SYSTEM_MESSAGE>\n[Message] timestamp=t sender=system '
+        + 'priority=MESSAGE_PRIORITY_LOW content=[Notice] All your subagents and background tasks have been stopped due to server restart.\n</SYSTEM_MESSAGE>' },
       { step_index: 8, source: 'SYSTEM', type: 'CHECKPOINT', content: '# Resuming from a compaction\n\nSummary.' },
       { step_index: 9, source: 'SYSTEM', type: 'ERROR_MESSAGE', error: 'API error (attempt 1): unexpected EOF' },
     ];
