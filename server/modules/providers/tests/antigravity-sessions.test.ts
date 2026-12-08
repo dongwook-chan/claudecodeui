@@ -83,13 +83,19 @@ test('AGY restored tool rows decode native argument wrappers and retain metadata
     const history = await new AntigravitySessionsProvider().fetchHistory('app', { transcriptPath: transcript });
     const toolUses = history.messages.filter((message) => message.kind === 'tool_use');
     const toolResults = history.messages.filter((message) => message.kind === 'tool_result');
+    // The short transcript serializes each argument; rows carry the decoded values.
+    const decodedEdit = {
+      TargetFile: '/project/a b.ts', TargetContent: '"kept quotes"', ReplacementContent: 'replace\nwith two lines\n', AllowMultiple: false,
+    };
+    const decodedWrite = { Path: '/project/empty.txt', Content: '', Overwrite: false };
     assert.deepEqual(toolUses.map(({ toolName, toolInput }) => [toolName, toolInput]), [
-      ['Bash', { ...command, command: shell, description: 'Print two words' }],
-      ['Read', { ...read, file_path: '/project/a b.ts' }],
-      ['Edit', { ...edit, file_path: '/project/a b.ts', old_string: '"kept quotes"', new_string: 'replace\nwith two lines\n' }],
-      ['Write', { ...write, file_path: '/project/empty.txt', content: '' }],
-      ['write_file', append],
-      ['multi_replace_file_content', multi],
+      ['Bash', { CommandLine: shell, toolSummary: 'Print two words', WaitMsBeforeAsync: 500, command: shell, description: 'Print two words' }],
+      ['Read', { Path: '/project/a b.ts', StartLine: 3, file_path: '/project/a b.ts', offset: 3 }],
+      ['Edit', { ...decodedEdit, file_path: '/project/a b.ts', old_string: '"kept quotes"', new_string: 'replace\nwith two lines\n' }],
+      ['Write', { ...decodedWrite, file_path: '/project/empty.txt', content: '' }],
+      // Appended text is the file's new tail, drawn as added lines.
+      ['Edit', { ...decodedWrite, Append: true, file_path: '/project/empty.txt', old_string: '', new_string: '' }],
+      ['multi_replace_file_content', { TargetFile: '/project/a b.ts', ReplacementChunks: [{ TargetContent: 'first' }] }],
       ['run_command', '{"CommandLine":'],
       ['run_command', clippedCommand],
     ]);

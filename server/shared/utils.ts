@@ -111,72 +111,217 @@ export function parseAntigravityModelVariant(model: string): { family: string; l
 
 // ---------------------------
 //----------------- ANTIGRAVITY TOOL DISPLAY ------------
-const ANTIGRAVITY_TOOL_ROWS = new Map<string, 'Bash' | 'Read' | 'Edit' | 'Write'>([
-  ['run_command', 'Bash'],
-  ['read_file', 'Read'],
-  ['view_file', 'Read'],
-  ['edit_file', 'Edit'],
-  ['replace_file_content', 'Edit'],
-  ['write_file', 'Write'],
-  ['write_to_file', 'Write'],
-]);
+/**
+ * Where AGY tool arguments come from. `native` values keep their JSON types
+ * (ACP and stream-json events, `transcript_full.jsonl`); `serialized` values are
+ * each written as their own JSON literal (`transcript.jsonl`: `"Overwrite": "true"`).
+ */
+type AntigravityToolArgsSource = 'native' | 'serialized';
+
+const ANTIGRAVITY_CLIPPED_VALUE = /<truncated \d+ bytes>/;
+
+/** Decodes one serialized argument; a clipped or plain value stays a string. */
+function decodeSerializedAntigravityValue(value: unknown): unknown {
+  if (typeof value !== 'string') return value;
+  try {
+    return JSON.parse(value);
+  } catch {
+    return value;
+  }
+}
+
+/** Reads AGY tool arguments into a record of native values, or null when they are not an object. */
+function readAntigravityToolArgs(rawInput: unknown, source: AntigravityToolArgsSource): AnyRecord | null {
+  let input = readJsonRecord(typeof rawInput === 'string' ? unwrapJsonStringLiteral(rawInput) : rawInput);
+  if (!input) return null;
+  if (source === 'serialized') {
+    input = Object.fromEntries(Object.entries(input).map(([key, value]) => [key, decodeSerializedAntigravityValue(value)]));
+  }
+  return input;
+}
+
+/** A clipped serialized argument cannot provide a copyable command or an exact diff. */
+function readCompleteString(input: AnyRecord, ...keys: string[]): string | undefined {
+  for (const key of keys) {
+    const value = input[key];
+    if (typeof value === 'string') {
+      return value.startsWith('"') && ANTIGRAVITY_CLIPPED_VALUE.test(value) ? undefined : value;
+    }
+  }
+  return undefined;
+}
+
+/** Positive integer argument, serialized or native. */
+function readPositiveInteger(value: unknown): number | undefined {
+  const number = typeof value === 'string' ? Number(value) : value;
+  return typeof number === 'number' && Number.isSafeInteger(number) && number > 0 ? number : undefined;
+}
+
+const ANTIGRAVITY_STEP_STATUS: Record<string, string> = {
+  done: 'completed', completed: 'completed', in_progress: 'in_progress', pending: 'pending',
+};
+
+/** Maps AGY's `ask_question` questions onto the shared question card. */
+function toSharedQuestions(questions: unknown): AnyRecord[] | null {
+  if (!Array.isArray(questions)) return null;
+  const shared = questions.map((entry) => {
+    const question = readObjectRecord(entry);
+    if (typeof question?.question !== 'string') return null;
+    const options = Array.isArray(question.options) ? question.options : [];
+    return {
+      question: question.question,
+      header: '',
+      multiSelect: question.is_multi_select === true,
+      options: options.flatMap((option) => typeof option === 'string' ? [{ label: option, description: '' }] : []),
+    };
+  });
+  return shared.every(Boolean) ? shared as AnyRecord[] : null;
+}
 
 /**
  * Used by the providers module's Antigravity runtime and transcript reader to
- * supply shared chat tool rows. The transcript serializes string arguments
- * individually, while the live stream preserves literal string contents.
- * Keep the native arguments and use the original tool row when the payload
- * cannot faithfully be represented by a shared renderer.
+ * show AGY tools on the shared chat tool cards. Tools with a matching card
+ * are renamed and given the field names that card reads, keeping the native
+ * arguments alongside. Other tools keep their native name with decoded
+ * arguments, which the client's AGY tool configs render. A required
+ * argument that was clipped in a serialized transcript keeps the native row.
  */
 export function normalizeAntigravityToolCall(
   toolName: string,
   rawInput: unknown,
-  source: 'live' | 'history',
+  source: AntigravityToolArgsSource,
 ): { toolName: string; toolInput: unknown } {
-  const fallback = { toolName, toolInput: rawInput ?? {} };
-  const row = ANTIGRAVITY_TOOL_ROWS.get(toolName);
-  if (!row) return fallback;
-  const input = readJsonRecord(typeof rawInput === 'string' ? unwrapJsonStringLiteral(rawInput) : rawInput);
-  if (!input) return fallback;
+  const input = readAntigravityToolArgs(rawInput, source);
+  if (!input) return { toolName, toolInput: rawInput ?? {} };
+  const fallback = { toolName, toolInput: input };
+  const filePath = readCompleteString(input, 'file_path', 'Path', 'AbsolutePath', 'TargetFile', 'path');
 
-  const readString = (...keys: string[]) => {
-    for (const key of keys) {
-      const value: unknown = input[key];
-      if (typeof value === 'string') {
-        if (source === 'live') return value;
-        const decoded = unwrapJsonStringLiteral(value);
-        // A clipped JSON string cannot provide a copyable command or an exact diff.
-        if (decoded === value && value.startsWith('"') && /<truncated \d+ bytes>/.test(value)) return undefined;
-        return decoded;
-      }
+  switch (toolName) {
+    case 'run_command': {
+      const command = readCompleteString(input, 'command', 'CommandLine');
+      if (!command) return fallback;
+      const description = readCompleteString(input, 'description', 'toolSummary');
+      return { toolName: 'Bash', toolInput: { ...input, command, ...(description !== undefined && { description }) } };
     }
-    return undefined;
-  };
+    case 'read_file':
+    case 'view_file': {
+      if (!filePath) return fallback;
+      const start = readPositiveInteger(input.StartLine);
+      const end = readPositiveInteger(input.EndLine);
+      return { toolName: 'Read', toolInput: {
+        ...input, file_path: filePath,
+        ...(start !== undefined && { offset: start }),
+        ...(start !== undefined && end !== undefined && end >= start && { limit: end - start + 1 }),
+      } };
+    }
+    case 'edit_file':
+    case 'replace_file_content': {
+      const oldText = readCompleteString(input, 'old_string', 'Target', 'TargetContent');
+      const newText = readCompleteString(input, 'new_string', 'Replacement', 'ReplacementContent');
+      if (!filePath || oldText === undefined || newText === undefined) return fallback;
+      return { toolName: 'Edit', toolInput: { ...input, file_path: filePath, old_string: oldText, new_string: newText } };
+    }
+    case 'write_file':
+    case 'write_to_file': {
+      const content = readCompleteString(input, 'content', 'Content', 'CodeContent');
+      if (!filePath || content === undefined) return fallback;
+      // A plan written for review reads as the plan, not as a new file.
+      if (readObjectRecord(input.ArtifactMetadata)?.RequestFeedback === true) {
+        return { toolName: 'ExitPlanMode', toolInput: { ...input, file_path: filePath, plan: content } };
+      }
+      // Appended text is only the tail of the file, so it is shown as added lines.
+      if (input.Append === true) {
+        return { toolName: 'Edit', toolInput: { ...input, file_path: filePath, old_string: '', new_string: content } };
+      }
+      return { toolName: 'Write', toolInput: { ...input, file_path: filePath, content } };
+    }
+    case 'search_web': {
+      const query = readCompleteString(input, 'query', 'Query');
+      return query ? { toolName: 'WebSearch', toolInput: { ...input, query } } : fallback;
+    }
+    case 'update_steps': {
+      if (!Array.isArray(input.steps)) return fallback;
+      const todos = input.steps.flatMap((entry) => {
+        const step = readObjectRecord(entry);
+        if (typeof step?.title !== 'string') return [];
+        const status = ANTIGRAVITY_STEP_STATUS[String(step.status)] ?? 'pending';
+        return [{ content: step.title, activeForm: step.title, status }];
+      });
+      // AGY rewrites its plan before nearly every step; the client draws these
+      // as collapsed checklists, so it keeps a name of its own.
+      return { toolName: 'update_steps', toolInput: { ...input, todos } };
+    }
+    case 'ask_question': {
+      const questions = toSharedQuestions(input.questions);
+      return questions ? { toolName: 'AskUserQuestion', toolInput: { ...input, questions } } : fallback;
+    }
+    case 'invoke_subagent': {
+      const prompt = readCompleteString(input, 'Prompt', 'prompt');
+      if (prompt === undefined) return fallback;
+      const role = readCompleteString(input, 'Role');
+      const type = readCompleteString(input, 'TypeName');
+      return { toolName: 'Agent', toolInput: {
+        ...input, prompt, description: role || type || 'Subagent',
+        ...(type && { subagent_type: type }),
+        ...(typeof input.Model === 'string' && input.Model && { model: input.Model }),
+      } };
+    }
+    default:
+      return fallback;
+  }
+}
 
-  if (row === 'Bash') {
-    const command = readString('command', 'CommandLine');
-    if (!command) return fallback;
-    const description = readString('description', 'toolSummary');
-    return { toolName: row, toolInput: { ...input, command, ...(description !== undefined && { description }) } };
+/**
+ * Used by the Antigravity runtime and transcript reader to put an answered
+ * `ask_question` on its card. AGY reports answers as `A1: green` lines in
+ * question order; each becomes the shared `answers` map keyed by question.
+ */
+export function withAntigravityQuestionAnswers(toolInput: unknown, answerText: string): unknown {
+  const input = readObjectRecord(toolInput);
+  const questions = Array.isArray(input?.questions) ? input.questions : null;
+  if (!input || !questions) return toolInput;
+  const answers: Record<string, string> = {};
+  for (const line of answerText.split('\n')) {
+    const match = /^A(\d+): (.*)$/.exec(line.trim());
+    const question = match ? readObjectRecord(questions[Number(match[1]) - 1])?.question : undefined;
+    if (match && typeof question === 'string' && match[2].trim()) answers[question] = match[2].trim();
+  }
+  return Object.keys(answers).length ? { ...input, answers } : toolInput;
+}
+
+/**
+ * Used by the Antigravity runtime and transcript reader to turn AGY's tool
+ * result text into what the shared cards show. AGY prefixes results with
+ * `Created At`/`Completed At` lines and wraps command output in an exit code
+ * notice; a failed step or a nonzero exit becomes an error result.
+ */
+export function normalizeAntigravityToolResult(
+  toolName: string,
+  rawContent: string,
+  status?: string,
+): { content: string; isError: boolean } {
+  let content = rawContent.replace(/\r\n/g, '\n').replace(/^(?:(?:Created|Completed) At: [^\n]*\n)+/, '');
+  let isError = status === 'ERROR' || status === 'CANCELED' || status === 'failed';
+
+  const stepError = /^Encountered error in step execution: ([\s\S]*)$/.exec(content);
+  if (stepError) return { content: stepError[1].trim(), isError: true };
+
+  const background = /^Tool is running as a background task with task id: (\S+)\n(?:Task Description: [^\n]*\n)?(?:Task logs are available at: (\S+))?/.exec(content);
+  if (background) {
+    const taskId = background[1].split('/').pop();
+    const log = background[2]?.replace(/^file:\/\//, '');
+    return { content: `Running in the background as ${taskId}${log ? `\nLog: ${log}` : ''}`, isError: false };
   }
 
-  const filePath = readString('file_path', 'Path', 'AbsolutePath', 'TargetFile', 'path');
-  if (!filePath) return fallback;
-  const fileInput = { ...input, file_path: filePath };
-  if (row === 'Read') return { toolName: row, toolInput: fileInput };
-
-  if (row === 'Edit') {
-    const oldText = readString('old_string', 'Target', 'TargetContent');
-    const newText = readString('new_string', 'Replacement', 'ReplacementContent');
-    if (oldText === undefined || newText === undefined) return fallback;
-    return { toolName: row, toolInput: { ...fileInput, old_string: oldText, new_string: newText } };
+  const exit = /^Command exited with code (-?\d+)\.\n*(?:Command output:\n)?/.exec(content);
+  if (toolName === 'run_command' && exit) {
+    content = content.slice(exit[0].length);
+    if (exit[1] !== '0') {
+      isError = true;
+      content = `Exit code ${exit[1]}${content ? `\n${content}` : ''}`;
+    }
   }
-
-  // The full-file preview would show appended text as the whole file.
-  if (input.Append === true || input.Append === 'true') return fallback;
-  const content = readString('content', 'Content', 'CodeContent');
-  if (content === undefined) return fallback;
-  return { toolName: row, toolInput: { ...fileInput, content } };
+  return { content: content.trimEnd(), isError };
 }
 
 // ---------------------------
