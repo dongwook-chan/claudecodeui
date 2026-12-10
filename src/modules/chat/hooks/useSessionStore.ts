@@ -296,6 +296,33 @@ function dedupeAdjacentAssistantEchoes(merged: NormalizedMessage[]): NormalizedM
   return out;
 }
 
+/** Identity of a tool call or thought by content: tool name with key-sorted input, or the thought's text. */
+function persistedRowKey(message: NormalizedMessage): string {
+  if (message.kind === 'thinking') return `thinking\u0000${(message.content || '').trim()}`;
+  const sortKeys = (_key: string, value: unknown) => (value && typeof value === 'object' && !Array.isArray(value)
+    ? Object.fromEntries(Object.entries(value as Record<string, unknown>).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
+    : value);
+  return `tool\u0000${message.toolName ?? ''}\u0000${JSON.stringify(message.toolInput ?? null, sortKeys)}`;
+}
+
+/** Persisted tool calls and thoughts that no live row claims by id, counted by content. */
+function countPersistedCopiesWithoutLiveIds(
+  serverMessages: NormalizedMessage[],
+  realtimeMessages: NormalizedMessage[],
+): Map<string, number> {
+  const liveToolIds = new Set(realtimeMessages.flatMap((message) => (message.toolId ? [message.toolId] : [])));
+  const liveIds = new Set(realtimeMessages.map((message) => message.id));
+  const counts = new Map<string, number>();
+  for (const message of serverMessages) {
+    const claimed = message.kind === 'tool_use' ? Boolean(message.toolId && liveToolIds.has(message.toolId))
+      : message.kind === 'thinking' ? liveIds.has(message.id) : true;
+    if (claimed) continue;
+    const key = persistedRowKey(message);
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  return counts;
+}
+
 /**
  * After a server refresh, drop only the realtime rows the persisted transcript
  * already owns. Anything not yet on disk (common right after `complete`, while
@@ -312,9 +339,34 @@ function pruneRealtimeSupersededByServer(
 
   const serverIds = new Set(serverMessages.map((message) => message.id));
   const reconciledRealtimeMessages = removeOptimisticUserEchoes(serverMessages, realtimeMessages);
+  // Counted on first need: most refreshes have no live row without a persisted id.
+  let persistedCopies: Map<string, number> | null = null;
+  const supersededToolIds = new Set<string>();
+  const takePersistedCopy = (key: string) => {
+    persistedCopies ??= countPersistedCopiesWithoutLiveIds(serverMessages, reconciledRealtimeMessages);
+    const count = persistedCopies.get(key) ?? 0;
+    if (count > 0) persistedCopies.set(key, count - 1);
+    return count > 0;
+  };
 
   return reconciledRealtimeMessages.filter((message) => {
     if (serverIds.has(message.id)) {
+      return false;
+    }
+
+    // Some providers (Antigravity over ACP) cannot give live rows the ids the
+    // transcript assigns later. The persisted copy of the same call or thought
+    // then supersedes the live one, together with the live call's result.
+    if (message.kind === 'tool_use' && message.toolId
+      && !serverMessages.some((serverMessage) => serverMessage.kind === 'tool_use' && serverMessage.toolId === message.toolId)
+      && takePersistedCopy(persistedRowKey(message))) {
+      supersededToolIds.add(message.toolId);
+      return false;
+    }
+    if (message.kind === 'tool_result' && message.toolId && supersededToolIds.has(message.toolId)) {
+      return false;
+    }
+    if (message.kind === 'thinking' && takePersistedCopy(persistedRowKey(message))) {
       return false;
     }
 

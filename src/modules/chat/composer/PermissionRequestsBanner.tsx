@@ -42,6 +42,14 @@ const isOnceOnly = (context: unknown): boolean => (
   context !== null && typeof context === 'object' && (context as Record<string, unknown>).onceOnly === true
 );
 
+/** The command or file a request acts on, so the decision does not need the raw input opened. */
+const readRequestTarget = (input: unknown): string | null => {
+  if (!input || typeof input !== 'object') return null;
+  const record = input as Record<string, unknown>;
+  const target = record.command ?? record.file_path ?? record.url ?? record.query;
+  return typeof target === 'string' && target.trim() ? target.trim() : null;
+};
+
 const PatternList = ({ patterns }: { patterns: string[] }) => (
   <span className="ml-1 inline-flex flex-wrap gap-1 align-middle">
     {patterns.map((pattern) => (
@@ -121,6 +129,11 @@ export default function PermissionRequestsBanner({
                       Tool: <code className="rounded bg-muted px-1.5 py-0.5 text-xs">{request.toolName}</code>
                     </span>
                   </div>
+                  {readRequestTarget(request.input) && (
+                    <code className="mt-1 block max-h-24 overflow-auto whitespace-pre-wrap break-all rounded bg-muted px-1.5 py-1 text-xs text-foreground">
+                      {readRequestTarget(request.input)}
+                    </code>
+                  )}
                   {alwaysPatterns && requestedPatterns.length > 0 && (
                     <div className="mt-1 text-xs text-muted-foreground">
                       <PatternList patterns={requestedPatterns} />

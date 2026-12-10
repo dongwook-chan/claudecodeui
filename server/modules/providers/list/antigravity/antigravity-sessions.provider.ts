@@ -11,6 +11,7 @@ import {
   createNormalizedMessage,
   AppError,
   normalizeAntigravityToolCall,
+  normalizeAntigravityToolResult,
   parseFilesInputTag,
   parseImagesInputTag,
   readProtobufFields,
@@ -20,13 +21,17 @@ import {
   sanitizeLeafDirectoryName,
   sliceTailPage,
   stripAntigravityTags,
+  withAntigravityQuestionAnswers,
 } from '@/shared/index.js';
 
 const PROVIDER = 'antigravity';
 const WAITING_FOR_EVENTS = /^<WAITING_FOR_EVENTS>\s*<\/WAITING_FOR_EVENTS>$/;
 const TRUNCATION_MARKER = /<truncated \d+ bytes>/;
 
-type PendingAntigravityTool = { message: NormalizedMessage; toolName: string };
+/** A call waiting for its result; AGY writes the results right after the call's step, in call order. */
+type PendingAntigravityTool = {
+  message: NormalizedMessage; toolName: string; nativeToolName: string; resultStepIndex: number | null;
+};
 
 /** Resolves the native conversation DB without accepting path separators in a session id. */
 function resolveAntigravityConversationDbPath(providerSessionId: string | null): string | null {
@@ -138,6 +143,25 @@ function resolveAntigravityTranscriptPath(options: FetchHistoryOptions): string 
   );
 }
 
+/**
+ * AGY writes `transcript_full.jsonl` beside `transcript.jsonl` with the same
+ * steps, unclipped and with native argument values. Read it when present; the
+ * short transcript remains for older conversations.
+ */
+async function readAntigravityTranscript(
+  transcriptPath: string,
+): Promise<{ text: string; source: 'native' | 'serialized' }> {
+  if (path.basename(transcriptPath) === 'transcript.jsonl') {
+    try {
+      return { text: await readFile(path.join(path.dirname(transcriptPath), 'transcript_full.jsonl'), 'utf8'), source: 'native' };
+    } catch { /* Older AGY versions write only the short transcript. */ }
+  }
+  return {
+    text: await readFile(transcriptPath, 'utf8'),
+    source: path.basename(transcriptPath) === 'transcript_full.jsonl' ? 'native' : 'serialized',
+  };
+}
+
 /** Converts a provider timestamp into the normalized ISO representation. */
 function parseAntigravityTimestamp(value: unknown): string | undefined {
   const raw = readOptionalString(value);
@@ -149,26 +173,73 @@ function parseAntigravityTimestamp(value: unknown): string | undefined {
   return Number.isNaN(date.getTime()) ? undefined : date.toISOString();
 }
 
+/**
+ * A subagent agy launched in this conversation. `invoke_subagent` returns as
+ * soon as the agent starts; its report arrives later as a system message sent
+ * by the subagent's conversation id, and is folded into the launch card.
+ */
+type AntigravitySubagent = { call: NormalizedMessage; result: NormalizedMessage };
+
+/** Reads who sent agy's injected `<SYSTEM_MESSAGE>` and what it says. */
+function readAntigravitySystemMessage(content: string): { sender: string | undefined; message: string } {
+  const body = /<SYSTEM_MESSAGE>\s*([\s\S]*?)\s*<\/SYSTEM_MESSAGE>/.exec(content)?.[1] ?? content;
+  return {
+    sender: /\bsender=(\S+)/.exec(body)?.[1],
+    message: /\bcontent=([\s\S]*)$/.exec(body)?.[1]?.trim() ?? body.trim(),
+  };
+}
+
+/** Turns AGY's injected `<SYSTEM_MESSAGE>` (a finished background task or a notice) into one line. */
+function summarizeAntigravitySystemMessage(message: string): { summary: string; status: 'completed' | 'failed' } | null {
+  const task = /^Task id "(?:[^"]*\/)?([^"/]+)" (finished|was canceled) with result:\s*([\s\S]*)$/.exec(message);
+  if (task) {
+    if (task[2] === 'was canceled') return { summary: `Background task ${task[1]} was canceled`, status: 'failed' };
+    const exit = /Command exited with code (-?\d+)/.exec(task[3])?.[1];
+    return {
+      summary: `Background task ${task[1]} finished${exit === undefined ? '' : ` with exit code ${exit}`}`,
+      status: exit === undefined || exit === '0' ? 'completed' : 'failed',
+    };
+  }
+  // agy tells the model this whenever its process starts or a turn is stopped.
+  // Every chat turn starts a new process, so for the reader it is only noise.
+  if (/subagents and background tasks have been stopped due to/.test(message)) return null;
+  const line = message.replace(/^\[[A-Za-z]+\]\s*/, '').split('\n')[0]?.trim();
+  return line ? { summary: line.length > 240 ? `${line.slice(0, 240)}…` : line, status: 'completed' } : null;
+}
+
 /** Maps one AGY JSONL step into zero or more shared history messages. */
 function normalizeAntigravityHistoryStep(
-  rawStep: unknown, sessionId: string | null, pendingTools: PendingAntigravityTool[],
+  rawStep: unknown, sessionId: string | null, pendingTools: PendingAntigravityTool[], source: 'native' | 'serialized',
+  subagents: Map<string, AntigravitySubagent>,
 ): NormalizedMessage[] {
   const raw = readObjectRecord(rawStep);
   if (!raw) {
     return [];
   }
 
-  const source = readOptionalString(raw.source);
+  const stepSource = readOptionalString(raw.source);
   const type = readOptionalString(raw.type);
+  const status = readOptionalString(raw.status);
   const content = readOptionalString(raw.content);
+  const error = readOptionalString(raw.error);
+  const model = readOptionalString(raw.model);
   const stepIndex = raw.step_index;
   const baseId = `${sessionId || 'antigravity'}-${typeof stepIndex === 'number' ? stepIndex : generateMessageId('antigravity')}`;
   const timestamp = parseAntigravityTimestamp(raw.created_at);
 
-  if (source === 'USER_EXPLICIT' && type === 'USER_INPUT' && content?.trim()) {
+  if (stepSource === 'USER_EXPLICIT' && type === 'USER_INPUT' && content?.trim()) {
+    // A call still waiting here was denied or interrupted; it never gets a result,
+    // and leaving it queued would hand every later result to the wrong card.
+    const passed = pendingTools.filter(({ resultStepIndex }) => resultStepIndex === null
+      || typeof stepIndex !== 'number' || resultStepIndex < stepIndex);
+    pendingTools.splice(0, pendingTools.length, ...pendingTools.filter((tool) => !passed.includes(tool)));
+    const unfinished = passed.map(({ message, toolName }) => createNormalizedMessage({
+      id: `${message.id}-unfinished`, sessionId, timestamp, provider: PROVIDER, kind: 'tool_result', role: 'assistant',
+      toolName, toolId: message.toolId, content: 'The step did not run.', isError: true,
+    }));
     const parsed = parseFilesInputTag(stripAntigravityTags(content));
     const images = parseImagesInputTag(parsed.text);
-    return [createNormalizedMessage({
+    return [...unfinished, createNormalizedMessage({
       id: baseId,
       sessionId,
       timestamp,
@@ -182,7 +253,7 @@ function normalizeAntigravityHistoryStep(
     })];
   }
 
-  if (source === 'MODEL' && type === 'PLANNER_RESPONSE') {
+  if (stepSource === 'MODEL' && type === 'PLANNER_RESPONSE') {
     const messages: NormalizedMessage[] = [];
     const thinking = readOptionalString(raw.thinking);
     for (const [kind, text] of [['thinking', thinking], ['text', content]] as const) {
@@ -190,6 +261,7 @@ function normalizeAntigravityHistoryStep(
       messages.push(createNormalizedMessage({
         id: kind === 'thinking' && content ? `${baseId}-thinking` : baseId,
         sessionId, timestamp, provider: PROVIDER, kind, role: 'assistant', content: text.trim(),
+        ...(kind === 'text' && model && { model }),
       }));
     }
     for (const [index, entry] of (Array.isArray(raw.tool_calls) ? raw.tool_calls : []).entries()) {
@@ -197,25 +269,57 @@ function normalizeAntigravityHistoryStep(
       const toolName = readOptionalString(call?.name);
       if (!toolName) continue;
       const toolId = `${baseId}-tool-${index}`;
-      const normalizedTool = normalizeAntigravityToolCall(toolName, call?.args, 'history');
+      const normalizedTool = normalizeAntigravityToolCall(toolName, call?.args, source);
       const message = createNormalizedMessage({
         id: toolId, sessionId, timestamp, provider: PROVIDER, kind: 'tool_use', role: 'assistant',
         toolId, ...normalizedTool,
       });
-      pendingTools.push({ message, toolName: normalizedTool.toolName });
+      pendingTools.push({
+        message, toolName: normalizedTool.toolName, nativeToolName: toolName,
+        resultStepIndex: typeof stepIndex === 'number' ? stepIndex + 1 + index : null,
+      });
       messages.push(message);
+    }
+    if (status === 'ERROR' && error) {
+      messages.push(createNormalizedMessage({ id: `${baseId}-error`, sessionId, timestamp, provider: PROVIDER, kind: 'error', content: error }));
     }
     return messages;
   }
 
-  if (source === 'MODEL' && content?.trim()) {
-    const pendingTool = pendingTools.shift();
+  if (stepSource === 'MODEL' && content?.trim()) {
+    const position = typeof stepIndex === 'number'
+      ? pendingTools.findIndex(({ resultStepIndex }) => resultStepIndex === stepIndex)
+      : pendingTools.length ? 0 : -1;
+    const pendingTool = position >= 0 ? pendingTools.splice(position, 1)[0] : undefined;
     if (pendingTool) {
       // Live stream tool steps use the result step's index. Once known, give
       // both persisted rows those same identities so refresh can reconcile
       // the streamed cards instead of adding duplicate calls and results.
       pendingTool.message.id = `${baseId}-call`;
       pendingTool.message.toolId = `${baseId}-call`;
+    }
+    const result = normalizeAntigravityToolResult(pendingTool?.nativeToolName ?? '', content, status);
+    if (pendingTool?.nativeToolName === 'ask_question' && !result.isError) {
+      pendingTool.message.toolInput = withAntigravityQuestionAnswers(pendingTool.message.toolInput, result.content);
+    }
+    const subagentId = pendingTool?.nativeToolName === 'invoke_subagent' && !result.isError
+      ? /"conversationId":\s*"([^"]+)"/.exec(result.content)?.[1] : undefined;
+    if (pendingTool && subagentId) {
+      // The launch acknowledgement is not the agent's answer; the card runs until it reports.
+      const input = readObjectRecord(pendingTool.message.toolInput);
+      pendingTool.message.subagent = {
+        id: subagentId,
+        type: readOptionalString(input?.subagent_type),
+        name: readOptionalString(input?.description),
+        status: 'running',
+      };
+      const launch = createNormalizedMessage({
+        id: baseId, sessionId, timestamp, provider: PROVIDER, kind: 'tool_result', role: 'assistant',
+        toolName: pendingTool.toolName, toolId: pendingTool.message.toolId, content: '', isError: false,
+        toolUseResult: { isAsync: true },
+      });
+      subagents.set(subagentId, { call: pendingTool.message, result: launch });
+      return [launch];
     }
     return [createNormalizedMessage({
       id: baseId,
@@ -226,20 +330,49 @@ function normalizeAntigravityHistoryStep(
       role: 'assistant',
       toolName: pendingTool?.toolName ?? type ?? 'Antigravity Tool',
       toolId: pendingTool?.message.toolId ?? baseId,
-      content: content.trim(),
-      isError: type === 'ERROR_MESSAGE',
+      content: result.content,
+      isError: result.isError || type === 'ERROR_MESSAGE',
+      ...(result.imagePath && { toolUseResult: { imagePath: result.imagePath } }),
     })];
   }
 
-  if (source === 'SYSTEM' && type === 'ERROR_MESSAGE' && content?.trim()) {
+  if (stepSource === 'SYSTEM' && type === 'ERROR_MESSAGE' && (content ?? error)?.trim()) {
     return [createNormalizedMessage({
       id: baseId,
       sessionId,
       timestamp,
       provider: PROVIDER,
       kind: 'error',
-      content: content.trim(),
+      content: (content ?? error)!.trim(),
     })];
+  }
+
+  // AGY resumes from a summary after compacting; the chat draws it as one compaction row.
+  if (stepSource === 'SYSTEM' && type === 'CHECKPOINT' && content?.trim()) {
+    return [createNormalizedMessage({
+      id: baseId, sessionId, timestamp, provider: PROVIDER, kind: 'text', role: 'assistant',
+      content: content.trim(), isCompactSummary: true,
+    })];
+  }
+
+  if (stepSource === 'SYSTEM' && type === 'SYSTEM_MESSAGE' && content?.trim()) {
+    const { sender, message } = readAntigravitySystemMessage(content);
+    const subagent = sender ? subagents.get(sender) : undefined;
+    if (subagent?.call.subagent) {
+      // The report goes into the launch card; a later report replaces an earlier one.
+      subagent.call.subagent = { ...subagent.call.subagent, status: 'completed' };
+      subagent.result.content = message;
+      return [];
+    }
+    if (/subagents and background tasks have been stopped due to/.test(message)) {
+      for (const { call } of subagents.values()) {
+        if (call.subagent?.status === 'running') call.subagent = { ...call.subagent, status: 'stopped' };
+      }
+    }
+    const notice = summarizeAntigravitySystemMessage(message);
+    return notice ? [createNormalizedMessage({
+      id: baseId, sessionId, timestamp, provider: PROVIDER, kind: 'task_notification', ...notice,
+    })] : [];
   }
 
   return [];
@@ -330,9 +463,11 @@ export class AntigravitySessionsProvider implements IProviderSessions {
 
     const normalized: NormalizedMessage[] = [];
     const pendingTools: PendingAntigravityTool[] = [];
+    const subagents = new Map<string, AntigravitySubagent>();
     let lastTranscriptStepIndex = -1;
     try {
-      const lines = (await readFile(transcriptPath, 'utf8')).split(/\r?\n/);
+      const transcript = await readAntigravityTranscript(transcriptPath);
+      const lines = transcript.text.split(/\r?\n/);
       for (const line of lines) {
         const trimmed = line.trim();
         if (!trimmed) {
@@ -361,7 +496,7 @@ export class AntigravitySessionsProvider implements IProviderSessions {
             );
             if (restored !== null) raw.content = restored;
           }
-          normalized.push(...normalizeAntigravityHistoryStep(raw ?? step, sessionId, pendingTools));
+          normalized.push(...normalizeAntigravityHistoryStep(raw ?? step, sessionId, pendingTools, transcript.source, subagents));
         } catch {
           // A live transcript can end with a partially written JSONL record.
           // Preserve every complete entry instead of hiding the whole history.

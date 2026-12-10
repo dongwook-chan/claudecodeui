@@ -35,7 +35,7 @@ export type ToolDisplayConfig = {
     title?: string | ((result: any) => string);
     defaultOpen?: boolean;
     // Special result handlers
-    contentType?: 'markdown' | 'file-list' | 'todo-list' | 'text' | 'success-message' | 'task' | 'question-answer';
+    contentType?: 'markdown' | 'file-list' | 'todo-list' | 'text' | 'success-message' | 'task' | 'question-answer' | 'generated-image';
     getMessage?: (result: any) => string;
     getContentProps?: (result: any, context?: { toolName: string }) => any;
   };
@@ -48,6 +48,8 @@ export type ToolDisplayConfig = {
 const DESCRIPTIVE_INPUT_KEYS = [
   'command', 'cmd', 'file_path', 'path', 'filePath', 'pattern', 'query', 'url',
   'prompt', 'description', 'name', 'selector', 'text', 'skill', 'id',
+  // Antigravity names its arguments in PascalCase.
+  'CommandLine', 'Path', 'AbsolutePath', 'Query', 'Url', 'Prompt', 'Message', 'TaskId', 'Action',
 ] as const;
 
 /** Builds a one-line summary of an unmapped tool's input. */
@@ -70,6 +72,13 @@ function summarizeToolInput(input: unknown): string {
 
   const keys = Object.keys(record);
   return keys.length > 0 ? keys.slice(0, 3).join(', ') : 'Parameters';
+}
+
+/** Antigravity task and conversation ids are `<conversation uuid>/task-8`; the tail is what reads. */
+function shortTaskId(value: unknown): string {
+  if (typeof value !== 'string') return '';
+  const tail = value.split('/').pop() || value;
+  return /^[0-9a-f]{8}-[0-9a-f-]{27}$/i.test(tail) ? tail.slice(0, 8) : tail;
 }
 
 function sortJsonKeys(_key: string, value: unknown): unknown {
@@ -137,6 +146,14 @@ function readWrappedMcpText(value: unknown): string | undefined {
  */
 const UNIFIED_TOOL_LABELS: Record<string, string> = {
   TodoWrite: 'Checklist',
+  update_steps: 'Checklist',
+  // Antigravity's own tools, named for what they do rather than their API names.
+  manage_task: 'Task',
+  schedule: 'Timer',
+  manage_subagents: 'Subagents',
+  send_message: 'Message',
+  generate_image: 'Image',
+  swarm: 'Swarm',
   TodoRead: 'Checklist',
   AskUserQuestion: 'Question',
 };
@@ -778,6 +795,113 @@ export const TOOL_CONFIGS: Record<string, ToolDisplayConfig> = {
   },
 
   // ============================================================================
+  // ANTIGRAVITY TOOLS
+  // Antigravity tools with a shared card are renamed on the server; these are
+  // the ones only Antigravity has, kept under their native names.
+  // ============================================================================
+
+  manage_task: {
+    input: {
+      type: 'one-line',
+      label: 'Task',
+      getValue: (input) => [input.Action, shortTaskId(input.TaskId)].filter(Boolean).join(' · '),
+      action: 'none',
+      colorScheme: {
+        primary: 'text-gray-700 dark:text-gray-300',
+        border: 'border-gray-300 dark:border-gray-600',
+      }
+    },
+    result: {
+      type: 'collapsible',
+      title: 'Task output',
+      defaultOpen: false,
+      contentType: 'text',
+      getContentProps: (result) => ({ content: String(result?.content || ''), format: 'plain' })
+    }
+  },
+
+  schedule: {
+    input: {
+      type: 'one-line',
+      label: 'Timer',
+      getValue: (input) => {
+        const seconds = Number(input.DurationSeconds);
+        const delay = Number.isFinite(seconds) && seconds > 0
+          ? `${Math.floor(seconds / 60) ? `${Math.floor(seconds / 60)}m` : ''}${seconds % 60 ? `${seconds % 60}s` : ''}`
+          : '';
+        return [delay, input.Prompt].filter(Boolean).join(' · ');
+      },
+      getSecondary: (input) => input.TimerCondition ? `after ${shortTaskId(input.TimerCondition)}` : undefined,
+      action: 'none',
+      colorScheme: {
+        primary: 'text-gray-700 dark:text-gray-300',
+        secondary: 'text-gray-400',
+        border: 'border-gray-300 dark:border-gray-600',
+      }
+    },
+    result: {
+      hideOnSuccess: true
+    }
+  },
+
+  manage_subagents: {
+    input: {
+      type: 'one-line',
+      label: 'Subagents',
+      getValue: (input) => [input.Action, ...(Array.isArray(input.ConversationIds) ? input.ConversationIds.map(shortTaskId) : [])]
+        .filter(Boolean).join(' · '),
+      action: 'none',
+      colorScheme: {
+        primary: 'text-gray-700 dark:text-gray-300',
+        border: 'border-purple-400 dark:border-purple-500',
+      }
+    },
+    result: {
+      type: 'collapsible',
+      title: 'Subagents',
+      defaultOpen: false,
+      contentType: 'text',
+      getContentProps: (result) => ({ content: String(result?.content || ''), format: 'plain' })
+    }
+  },
+
+  send_message: {
+    input: {
+      type: 'collapsible',
+      title: (input) => (input.Recipient ? `to ${shortTaskId(input.Recipient)}` : 'to agent'),
+      defaultOpen: false,
+      contentType: 'markdown',
+      getContentProps: (input) => ({ content: String(input.Message || '') })
+    },
+    result: {
+      hideOnSuccess: true
+    }
+  },
+
+  generate_image: {
+    input: {
+      type: 'collapsible',
+      title: (input) => String(input.ImageName || 'Generated image'),
+      defaultOpen: false,
+      contentType: 'markdown',
+      getContentProps: (input) => ({
+        content: [input.Prompt, input.AspectRatio ? `*${input.AspectRatio}*` : ''].filter(Boolean).join('\n\n')
+      })
+    },
+    // The picture is what the call was for, so it shows without a click.
+    result: {
+      type: 'collapsible',
+      title: 'Generated image',
+      defaultOpen: true,
+      contentType: 'generated-image',
+      getContentProps: (result) => ({
+        imagePath: typeof result?.toolUseResult?.imagePath === 'string' ? result.toolUseResult.imagePath : '',
+        content: String(result?.content || ''),
+      })
+    }
+  },
+
+  // ============================================================================
   // DEFAULT FALLBACK
   // ============================================================================
 
@@ -839,6 +963,13 @@ export const TOOL_CONFIGS: Record<string, ToolDisplayConfig> = {
       }
     }
   }
+};
+
+// Antigravity rewrites its plan before nearly every step. Each update is the
+// same checklist, so it starts collapsed: the header names the step in flight.
+TOOL_CONFIGS.update_steps = {
+  ...TOOL_CONFIGS.TodoWrite,
+  input: { ...TOOL_CONFIGS.TodoWrite.input, defaultOpen: false },
 };
 
 /**

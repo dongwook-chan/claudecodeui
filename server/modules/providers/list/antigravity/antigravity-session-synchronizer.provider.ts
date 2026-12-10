@@ -23,7 +23,37 @@ type ParsedAntigravitySession = {
   sessionId: string;
   projectPath: string;
   sessionName?: string;
+  /** The first prompt, whitespace-collapsed; names derived from it were not chosen by the user. */
+  firstPrompt?: string;
+  /** The title agy gave the conversation, when it has one. */
+  title?: string;
 };
+
+/**
+ * Reads the title agy writes to `annotations/<id>.pbtxt` (`title:"..."`,
+ * protobuf text format with C-style escapes, UTF-8 kept as is or octal bytes).
+ */
+async function readAntigravityTitle(annotationsDir: string, sessionId: string): Promise<string | undefined> {
+  let text: string;
+  try { text = await readFile(path.join(annotationsDir, `${sessionId}.pbtxt`), 'utf8'); }
+  catch { return undefined; }
+  const raw = /^title:\s*"((?:[^"\\]|\\.)*)"/m.exec(text)?.[1];
+  if (!raw) return undefined;
+  const bytes: number[] = [];
+  const encoder = new TextEncoder();
+  const escapes: Record<string, string> = { n: '\n', t: '\t', r: '\r', '"': '"', "'": "'", '\\': '\\' };
+  for (let index = 0; index < raw.length; index += 1) {
+    const char = raw[index];
+    if (char !== '\\') { bytes.push(...encoder.encode(char)); continue; }
+    const octal = /^[0-7]{1,3}/.exec(raw.slice(index + 1))?.[0];
+    if (octal) { bytes.push(parseInt(octal, 8)); index += octal.length; continue; }
+    const next = raw[index + 1] ?? '';
+    bytes.push(...encoder.encode(escapes[next] ?? next));
+    index += 1;
+  }
+  const title = new TextDecoder().decode(new Uint8Array(bytes)).replace(/\s+/g, ' ').trim();
+  return title || undefined;
+}
 
 /** Decodes file URLs, including percent escapes and Windows drive/UNC paths. */
 function readWorkspacePath(value: unknown): string | undefined {
@@ -43,6 +73,7 @@ export class AntigravitySessionSynchronizer implements IProviderSessionSynchroni
   private readonly brainDir = path.join(os.homedir(), '.gemini', 'antigravity-cli', 'brain');
   private readonly summariesPath = path.join(os.homedir(), '.gemini', 'antigravity-cli', 'conversation_summaries.db');
   private readonly historyPath = path.join(os.homedir(), '.gemini', 'antigravity-cli', 'history.jsonl');
+  private readonly annotationsDir = path.join(os.homedir(), '.gemini', 'antigravity-cli', 'annotations');
   private readonly deferredFiles = new Set<string>();
   private hasCompletedStartupScan = false;
 
@@ -108,12 +139,18 @@ export class AntigravitySessionSynchronizer implements IProviderSessionSynchroni
     }
     // Re-read after filesystem I/O: runtime may have bound the app row meanwhile.
     const mapped = sessionsDb.getSessionByProviderSessionId(parsed.sessionId);
+    const storedName = (mapped ?? existing)?.custom_name?.replace(/\s+/g, ' ').trim();
+    // A name cut from the first prompt (by this sync or by the app's first
+    // message) gives way to agy's own title; one the user typed is kept.
+    const derivedName = !storedName || storedName === UNTITLED_ANTIGRAVITY_SESSION || storedName === 'Untitled Session'
+      || Boolean(parsed.firstPrompt?.startsWith(storedName));
+    const sessionName = derivedName ? parsed.title ?? parsed.sessionName : storedName;
     const sessionId = sessionsDb.createSession(
       parsed.sessionId, PROVIDER, mapped?.provider === PROVIDER ? mapped.project_path ?? parsed.projectPath : parsed.projectPath,
-      (mapped ?? existing)?.custom_name && (mapped ?? existing)?.custom_name !== UNTITLED_ANTIGRAVITY_SESSION
-        ? (mapped ?? existing)!.custom_name! : parsed.sessionName,
-      timestamps.createdAt, timestamps.updatedAt, filePath,
+      sessionName, timestamps.createdAt, timestamps.updatedAt, filePath,
     );
+    // App-created rows keep their stored name on upsert, so the title is set explicitly.
+    if (derivedName && parsed.title && storedName !== parsed.title) sessionsDb.updateSessionCustomName(sessionId, parsed.title);
     this.deferredFiles.delete(filePath);
     return sessionId;
   }
@@ -184,9 +221,12 @@ export class AntigravitySessionSynchronizer implements IProviderSessionSynchroni
       this.deferredFiles.add(filePath);
       return null;
     }
+    const title = await readAntigravityTitle(this.annotationsDir, sessionId);
     return {
       sessionId, projectPath,
       sessionName: normalizeSessionName(firstUserMessage, UNTITLED_ANTIGRAVITY_SESSION),
+      firstPrompt: firstUserMessage?.replace(/\s+/g, ' ').trim(),
+      title: title ? normalizeSessionName(title, UNTITLED_ANTIGRAVITY_SESSION) : undefined,
     };
   }
 

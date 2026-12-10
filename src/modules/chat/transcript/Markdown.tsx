@@ -1,5 +1,5 @@
 import React, { memo, useMemo, useState } from 'react';
-import ReactMarkdown from 'react-markdown';
+import ReactMarkdown, { defaultUrlTransform } from 'react-markdown';
 import type { Nodes, Root } from 'mdast';
 import remarkBreaks from 'remark-breaks';
 import remarkGfm from 'remark-gfm';
@@ -58,6 +58,20 @@ const decodeFileHref = (value: string): string => {
     },
   );
 };
+
+// Agents such as Antigravity link files as `file:///abs/path`; the editor wants
+// the path itself (`file:///C:/x` keeps its drive letter on Windows).
+const fileUrlToPath = (value: string): string => {
+  if (!/^file:\/\//i.test(value)) {
+    return value;
+  }
+  const withoutScheme = value.replace(/^file:\/\/(?:localhost)?/i, '');
+  return /^\/[a-z]:[\\/]/i.test(withoutScheme) ? withoutScheme.slice(1) : withoutScheme;
+};
+
+// react-markdown drops `file:` hrefs as unsafe. Keep them so the link opens
+// the file in the editor; the click handler never navigates to them.
+const keepFileUrls = (url: string): string => (/^file:\/\//i.test(url) ? url : defaultUrlTransform(url));
 
 // A usable file path contains a separator or a filename with an extension.
 const looksLikeFilePath = (value?: string): value is string => {
@@ -355,7 +369,7 @@ function MarkdownBodyRenderer({ children, breaks = false }: Omit<MarkdownProps, 
                 // a filename is not mistaken for a line suffix. Link text is
                 // already literal text and must not be URL-decoded.
                 const path = stripLineSuffix(reference);
-                const filePath = href === fileRef ? decodeFileHref(path) : path;
+                const filePath = href === fileRef ? fileUrlToPath(decodeFileHref(path)) : path;
                 if (filePath.endsWith('/')) {
                   openDirectory(filePath);
                   return;
@@ -384,7 +398,7 @@ function MarkdownBodyRenderer({ children, breaks = false }: Omit<MarkdownProps, 
   );
 
   return (
-    <ReactMarkdown remarkPlugins={remarkPlugins} rehypePlugins={rehypePlugins} components={components as any}>
+    <ReactMarkdown remarkPlugins={remarkPlugins} rehypePlugins={rehypePlugins} components={components as any} urlTransform={keepFileUrls}>
       {content}
     </ReactMarkdown>
   );
