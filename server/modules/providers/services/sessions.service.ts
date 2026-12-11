@@ -781,7 +781,16 @@ export const sessionsService = {
     }
 
     const sessions = providerRegistry.resolveProvider(session.provider as LLMProvider).sessions;
-    await sessions.rewindSession?.(sessionId, keepThroughId);
+    if (!sessions.rewindSession) return;
+    await sessions.rewindSession(sessionId, keepThroughId);
+    if (session.provider === 'codex') {
+      try {
+        sessionRuntimeFailuresDb.clearUnbound(sessionId);
+      } catch (error) {
+        // The native rewind already succeeded. Let the admitted edit continue.
+        console.warn('[Sessions] Could not clear pre-transcript Codex failures after rewind', { sessionId }, error);
+      }
+    }
   },
 
   /**
@@ -860,8 +869,12 @@ export const sessionsService = {
     const projectPath = session.project_path ?? '';
     const requestedLimit = options.limit ?? null;
     const requestedOffset = options.offset ?? 0;
-    const failures = provider === 'codex' ? sessionRuntimeFailuresDb.list(sessionId) : [];
     const clearedSegments = sessionsDb.getClearedContextSegments(sessionId);
+    const visibleProviderIds = new Set([session.provider_session_id, ...clearedSegments.map((segment) => segment.providerSessionId)]);
+    const failures = provider === 'codex'
+      ? sessionRuntimeFailuresDb.list(sessionId).filter((failure) => visibleProviderIds.has(failure.diagnostics.providerSessionId)
+        || failure.diagnostics.providerSessionId === null)
+      : [];
     if (clearedSegments.length === 0 && failures.length === 0) {
       return readCurrentContextHistory(session, requestedLimit, requestedOffset);
     }
@@ -873,11 +886,27 @@ export const sessionsService = {
     for (const segment of clearedSegments) {
       messages.push(...await readClearedContextSegment(sessionId, provider, projectPath, segment));
     }
-    const current = await readCurrentContextHistory(session, null, 0);
+    let current: FetchHistoryResult;
+    let historyWarning: NormalizedMessage | undefined;
+    try {
+      current = await readCurrentContextHistory(session, null, 0);
+    } catch (error) {
+      if (failures.length === 0 || !(error instanceof AppError)
+        || !['CODEX_HISTORY_SOURCE_UNAVAILABLE', 'CODEX_HISTORY_SOURCE_INVALID'].includes(error.code)) {
+        throw error;
+      }
+      // Keep saved failures visible and retry the native read on the next request.
+      current = { messages: [], total: 0, hasMore: false, offset: 0, limit: null };
+      historyWarning = createNormalizedMessage({
+        id: `codex-history-error-${session.provider_session_id}`, sessionId, kind: 'error', provider: 'codex',
+        timestamp: failures[failures.length - 1].timestamp, content: `${error.message} (${error.code})`,
+      });
+    }
     messages.push(...current.messages);
+    const nativeErrors = messages.filter((message) => message.kind === 'error');
     for (const failure of failures) {
-      const alreadyVisible = messages.some((message) => message.kind === 'error'
-        && message.timestamp >= failure.startedAt && message.timestamp <= failure.timestamp);
+      const alreadyVisible = nativeErrors.some((message) =>
+        message.timestamp >= failure.startedAt && message.timestamp <= failure.timestamp);
       if (!alreadyVisible) {
         messages.push(createNormalizedMessage({
           id: failure.id, sessionId, timestamp: failure.timestamp,
@@ -885,6 +914,7 @@ export const sessionsService = {
         }));
       }
     }
+    if (historyWarning) messages.push(historyWarning);
     if (failures.length > 0) messages.sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp));
     const { page, hasMore } = sliceTailPage(messages, requestedLimit, Math.max(0, requestedOffset));
     return {
