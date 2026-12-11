@@ -66,6 +66,7 @@ const renderHandlers = () => {
       getMessages: () => stored,
       updateStreaming: () => {},
       finalizeStreaming: () => {},
+      finishHistoryEdit: () => false,
     } as unknown as SessionStore,
   }));
 

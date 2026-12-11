@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { TFunction } from 'i18next';
 
 import { ApiRequestError, api, readApiJson } from '@/shared/api';
+import { carrySessionReadPosition } from '@/shared/utils';
 import { subscribeToUserPreferences } from '@/shared/userSettings';
 import { usePaletteOps } from '@/modules/command-palette';
 import type { ArchivedProjectListItem, ArchivedSessionListItem, ConversationProjectResult, ConversationSearchResults, LLMProvider, Project, ProjectSession, ProjectSortOrder, RecentConversationListItem, SearchProgress, ActiveSidebarRename, PendingSidebarDeletion, PendingSessionRemoval, ServerEvent, SessionMoveResult, SessionRemovalPreview, SessionTitleSearchResult, SessionWithProvider, SidebarSearchMode, SidebarSessionSelection } from '@/shared/types';
@@ -1424,6 +1425,7 @@ export function useSidebarController({
           throw new Error(payload?.message || `HTTP ${response.status}`);
         }
 
+        carrySessionReadPosition(session.id, forkedSessionId);
         onSessionSelect({
           id: forkedSessionId,
           summary: payload.data.sessionName,
