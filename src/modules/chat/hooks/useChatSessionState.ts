@@ -232,12 +232,13 @@ export function useChatSessionState({
   const searchRequestId = selectedSession?.__searchTargetId;
   const sidebarSearch = useMemo<{ sessionId: string; target: SearchTarget } | null>(() => {
     if (!selectedSession?.id || typeof searchSnippet !== 'string' || !searchSnippet) return null;
+    const target: SearchTarget = {
+      snippet: searchSnippet,
+      timestamp: typeof searchTimestamp === 'string' ? searchTimestamp : undefined,
+    };
     return {
       sessionId: selectedSession.id,
-      target: {
-        snippet: searchSnippet,
-        timestamp: typeof searchTimestamp === 'string' ? searchTimestamp : undefined,
-      },
+      target,
     };
   }, [selectedSession?.id, searchRequestId, searchSnippet, searchTimestamp]);
   // A quote jump supersedes the current sidebar target for this visit only.

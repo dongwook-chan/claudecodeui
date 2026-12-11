@@ -17,7 +17,7 @@ export type { CustomProviderModelRecord, ProviderSessionModel, ProviderRunFuncti
 export { errorMessage } from './utils.js';
 
 // Providers uses the shared history and runtime summary contracts through this barrel.
-export type { AuthenticatedWebSocketRequest, BackgroundTaskSummary, ClearedContextSegment, FetchHistoryOptions, FetchHistoryResult, NormalizedMessage, ProviderPermissionDecision, WorkflowAgentActivity } from './types.js';
+export type { AuthenticatedWebSocketRequest, BackgroundTaskSummary, ClearedContextSegment, FetchHistoryOptions, FetchHistoryResult, HistoryCacheDependencies, NormalizedMessage, ProviderPermissionDecision, WorkflowAgentActivity } from './types.js';
 export { parseIncomingJsonObject, sliceTailPage } from './utils.js';
 
 // Session persistence uses canonical path normalization and fork/history metadata.

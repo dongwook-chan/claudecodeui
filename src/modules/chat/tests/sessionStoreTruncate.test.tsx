@@ -310,8 +310,6 @@ describe('truncateAt', () => {
         setTokenBudget: vi.fn(),
         pendingPermissionRequests: [],
         setPendingPermissionRequests: vi.fn(),
-        streamTimerRef: { current: null },
-        accumulatedStreamRef: { current: '' },
         lastSeqRef: { current: new Map() },
         statusCheckSentAtRef: { current: subscriptions },
         requestLatestMessages: async (id) => { refresh = store.refreshLatestFromServer(id); },

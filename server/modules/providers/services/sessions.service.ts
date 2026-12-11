@@ -364,12 +364,13 @@ async function readCurrentContextHistory(
   const fullHistory = await sessionHistoryCache.getFullHistory({
     sessionId,
     transcriptPath,
-    loadFull: () => providerSessions.fetchHistory(sessionId, {
+    loadFull: (historyDependencies) => providerSessions.fetchHistory(sessionId, {
       limit: null,
       offset: 0,
       projectPath,
       providerSessionId,
       jsonlPath: session.jsonl_path ?? null,
+      historyDependencies,
     }),
   });
 

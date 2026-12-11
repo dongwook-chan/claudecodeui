@@ -135,12 +135,12 @@ async function jumpToQuoteSource(options: {
 
   // Model the DOM contract used by the transcript, including side-question keys.
   const container = document.createElement('div');
-  const messages = mergeSideQuestions(normalizedToChatMessages(wholeTranscript), options.sideQuestions ?? []);
-  const keys = getMessageKeys(messages);
-  for (const message of messages) {
+  const transcript = mergeSideQuestions(normalizedToChatMessages(wholeTranscript), options.sideQuestions ?? [], {});
+  const messageKeys = getMessageKeys(transcript);
+  for (const message of transcript) {
     const row = document.createElement('div');
+    row.dataset.messageKey = messageKeys.get(message);
     row.dataset.messageTimestamp = String(message.timestamp);
-    row.dataset.messageKey = keys.get(message);
     container.appendChild(row);
   }
   (result.current.scrollContainerRef as { current: HTMLDivElement | null }).current = container;

@@ -22,6 +22,7 @@ test('keeps an off-screen stream as one message when the viewed session changes'
     appendRealtime,
     updateStreaming,
     finalizeStreaming,
+    finishHistoryEdit: vi.fn(() => false),
   } as unknown as SessionStore;
 
   const { rerender } = renderHook(
