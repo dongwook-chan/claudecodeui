@@ -8,12 +8,11 @@ import test from 'node:test';
 
 import express, { type NextFunction, type Request, type Response } from 'express';
 
-import { closeConnection, initializeDatabase, sessionsDb } from '@/modules/database/index.js';
+import { closeConnection, initializeDatabase, providerModelsDb, sessionsDb } from '@/modules/database/index.js';
 import providerRouter from '@/modules/providers/provider.routes.js';
 import { providerRegistry } from '@/modules/providers/provider.registry.js';
-import type { IProvider } from '@/shared/interfaces.js';
-import type { BackgroundTaskSummary, WorkflowAgentActivity } from '@/shared/types.js';
-import { AppError, IS_PLATFORM } from '@/shared/utils.js';
+import type { IProvider, BackgroundTaskSummary, ProviderModelsDefinition, ProviderSessionModel, WorkflowAgentActivity } from '@/shared/index.js';
+import { AppError, IS_PLATFORM } from '@/shared/index.js';
 
 async function withProviderServer(
   run: (baseUrl: string, workspacePath: string) => Promise<void>,
@@ -56,6 +55,49 @@ async function withProviderServer(
     await rm(tempDirectory, { recursive: true, force: true });
   }
 }
+
+test('model APIs hide superseded releases and normalize stale saved and explicit selections', async () => {
+  const adapter = providerRegistry.resolveProvider('codex').models;
+  const originalModels = adapter.getSupportedModels;
+  adapter.getSupportedModels = async () => ({
+    OPTIONS: [
+      { value: 'gpt-6.2-astra', label: 'Astra' },
+      { value: 'gpt-6.1-sol', label: 'Old Sol' },
+      { value: 'gpt-6.2-sol', label: 'New Sol' },
+    ],
+    DEFAULT: 'gpt-6.1-sol',
+  });
+  try {
+    await withProviderServer(async (baseUrl, workspacePath) => {
+      sessionsDb.createAppSession('old-model', 'codex', workspacePath);
+      sessionsDb.setSessionModel('old-model', 'gpt-6.1-sol');
+      providerModelsDb.createCustomProviderModel('codex', { id: 'gpt-6-sol', model: 'Legacy custom Sol' });
+      const modelsResponse = await fetch(`${baseUrl}/api/providers/codex/models`);
+      const { data: { models } } = await modelsResponse.json() as { data: { models: ProviderModelsDefinition } };
+      assert.equal(modelsResponse.status, 200);
+      assert.deepEqual(models.OPTIONS.map((option: { value: string }) => option.value), ['gpt-6.2-astra', 'gpt-6.2-sol']);
+      assert.equal(models.DEFAULT, 'gpt-6.2-sol');
+      assert.equal(models.SUPERSEDED_MODELS?.['gpt-6-sol'], 'gpt-6.2-sol');
+      assert.equal(providerModelsDb.listCustomProviderModels('codex').length, 1);
+
+      const activeUrl = `${baseUrl}/api/providers/codex/sessions/old-model/active-model`;
+      const active = await (await fetch(activeUrl)).json() as { data: ProviderSessionModel };
+      assert.equal(active.data.model, 'gpt-6.2-sol');
+      for (const sessionId of ['old-model', 'not-created-yet']) {
+        const response = await fetch(`${baseUrl}/api/providers/codex/sessions/${sessionId}/active-model`, {
+          method: 'POST', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ model: 'gpt-5.6-sol' }),
+        });
+        assert.equal(response.status, 200);
+        const selection = await response.json() as { data: ProviderSessionModel };
+        assert.equal(selection.data.model, 'gpt-6.2-sol');
+      }
+      assert.equal(sessionsDb.getSessionById('old-model')?.model, 'gpt-6.2-sol');
+    });
+  } finally {
+    adapter.getSupportedModels = originalModels;
+  }
+});
 
 test('session creation route names a CloudCLI session from the initial message', async () => {
   await withProviderServer(async (baseUrl, workspacePath) => {

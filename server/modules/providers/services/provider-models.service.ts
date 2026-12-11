@@ -1,7 +1,7 @@
 import { appConfigDb, providerModelsDb, sessionsDb } from '@/modules/database/index.js';
 import { providerRegistry } from '@/modules/providers/provider.registry.js';
 import { providerCapabilitiesService } from '@/modules/providers/services/provider-capabilities.service.js';
-import type { IProvider } from '@/shared/interfaces.js';
+import type { IProvider } from '@/shared/index.js';
 import type {
   CustomProviderModelInput,
   CustomProviderModelRecord,
@@ -10,8 +10,8 @@ import type {
   ProviderModelOption,
   ProviderModelsDefinition,
   ProviderSessionModel,
-} from '@/shared/types.js';
-import { AppError } from '@/shared/utils.js';
+} from '@/shared/index.js';
+import { AppError } from '@/shared/index.js';
 
 /** Session-row access the service needs, narrowed so tests can stub it. */
 type ProviderModelsSessionStore = {
@@ -100,6 +100,58 @@ const readCustomModelEffortLevels = (provider: LLMProvider): string[] => (
   providerCapabilitiesService.getProviderCapabilities(provider).effortLevels
 );
 
+/** Recognizes versioned model IDs without guessing families from display names. */
+const readModelFamily = (model: string) => {
+  const numeric = /^((?:[^/]+\/)*)(gpt|gemini)-(\d{1,3}(?:\.\d{1,3})*)(-[a-z][a-z0-9-]*)?$/.exec(model);
+  if (numeric) {
+    const suffix = numeric[4] ?? '';
+    // AGY encodes reasoning in the ID. All efforts belong to the same release.
+    const variant = numeric[2] === 'gemini'
+      ? /-(low|medium|high|xhigh|max|ultra)$/.exec(suffix)?.[0] ?? ''
+      : '';
+    return {
+      family: `${numeric[1]}${numeric[2]}${variant ? suffix.slice(0, -variant.length) : suffix}`,
+      version: numeric[3].split('.').map(Number),
+      variant,
+    };
+  }
+
+  // Dated snapshots and symbolic aliases (e.g. `sonnet`, `auto`) stay distinct.
+  const claude = /^((?:[^/]+\/)*)claude-(opus|sonnet|haiku)-(\d+)(?:[.-](\d{1,3}))?(-thinking)?$/.exec(model);
+  return claude ? {
+    family: `${claude[1]}claude-${claude[2]}`,
+    version: [Number(claude[3]), Number(claude[4] ?? 0)],
+    variant: claude[5] ?? '',
+  } : null;
+};
+
+const compareModelVersions = (left: number[], right: number[]): number => {
+  for (let index = 0; index < Math.max(left.length, right.length); index += 1) {
+    const difference = (left[index] ?? 0) - (right[index] ?? 0);
+    if (difference !== 0) return difference;
+  }
+  return 0;
+};
+
+/** Also handles an old saved ID which has already disappeared from the catalog. */
+const findNewerModel = (model: string, options: ProviderModelOption[]): ProviderModelOption | undefined => {
+  const original = readModelFamily(model);
+  if (!original) return undefined;
+  let newest = original;
+  let replacement: ProviderModelOption | undefined;
+  for (const option of options) {
+    const candidate = readModelFamily(option.value);
+    if (!candidate || candidate.family !== original.family) continue;
+    const order = compareModelVersions(candidate.version, newest.version);
+    if (order > 0 || (replacement && order === 0
+      && candidate.variant === original.variant && newest.variant !== original.variant)) {
+      newest = candidate;
+      replacement = option;
+    }
+  }
+  return replacement;
+};
+
 /**
  * Builds the catalog every picker, command, and runtime reads.
  *
@@ -113,6 +165,9 @@ const readCustomModelEffortLevels = (provider: LLMProvider): string[] => (
  * hand, then an update shipped it) is left out while the built-ins are listed:
  * ids must stay unique in a picker, and lookups already found the built-in
  * first. The row is kept, so it returns if the built-in is ever removed.
+ * Only the newest numeric release of each recognized family is selectable.
+ * This is evaluated after the custom-only scope, against models available in
+ * that catalog. Obsolete rows stay stored and map directly to their replacement.
  */
 const mergeProviderModels = (
   provider: LLMProvider,
@@ -127,14 +182,21 @@ const mergeProviderModels = (
     .filter((record) => customModelsOnly || !builtInIds.has(record.modelId))
     .map(toCustomProviderModelOption);
   const listOnlyCustomModels = customModelsOnly && customOptions.length > 0;
+  const options = listOnlyCustomModels
+    ? customOptions
+    : [
+      ...predefined.OPTIONS.map((option) => ({ ...option, isCustom: false })),
+      ...customOptions.filter((option) => !builtInIds.has(option.value)),
+    ];
+  const supersededModels = Object.fromEntries(options.flatMap((option) => {
+    const replacement = findNewerModel(option.value, options);
+    return replacement ? [[option.value, replacement.value]] : [];
+  }));
+  const defaultModel = listOnlyCustomModels ? customOptions[0].value : predefined.DEFAULT;
   return {
-    OPTIONS: listOnlyCustomModels
-      ? customOptions
-      : [
-        ...predefined.OPTIONS.map((option) => ({ ...option, isCustom: false })),
-        ...customOptions.filter((option) => !builtInIds.has(option.value)),
-      ],
-    DEFAULT: listOnlyCustomModels ? customOptions[0].value : predefined.DEFAULT,
+    OPTIONS: options.filter((option) => !Object.hasOwn(supersededModels, option.value)),
+    DEFAULT: findNewerModel(defaultModel, options)?.value ?? defaultModel,
+    ...(Object.keys(supersededModels).length ? { SUPERSEDED_MODELS: supersededModels } : {}),
     // Copied so no caller can mutate the shared capability matrix.
     EFFORT_LEVELS: [...readCustomModelEffortLevels(provider)],
     CUSTOM_MODELS_ONLY: customModelsOnly,
@@ -536,6 +598,8 @@ export const createProviderModelsService = (dependencies: ProviderModelsServiceD
    *   2. the provider's own session state for externally-created sessions;
    *   3. `requestedModel`, the client's current default;
    *   4. the source-controlled provider catalog default.
+   * An obsolete selection resolves to the newest available member of its own
+   * family without rewriting history or another family's selection.
    */
   const resolveSessionModel = async (
     provider: LLMProvider,
@@ -545,6 +609,10 @@ export const createProviderModelsService = (dependencies: ProviderModelsServiceD
     const normalizedRequestedModel = typeof options.requestedModel === 'string'
       ? options.requestedModel.trim()
       : '';
+    const providerCatalog = await getProviderModels(provider);
+    const selectableModel = (model: string): string => (
+      findNewerModel(model, providerCatalog.OPTIONS)?.value ?? model
+    );
 
     if (normalizedSessionId) {
       const recordedSelection = readRecordedSessionSelection(normalizedSessionId);
@@ -552,14 +620,12 @@ export const createProviderModelsService = (dependencies: ProviderModelsServiceD
         return {
           provider,
           sessionId: normalizedSessionId,
-          model: recordedSelection.model,
+          model: selectableModel(recordedSelection.model),
           effort: recordedSelection.effort,
           source: 'session',
         };
       }
 
-      const predefined = await resolveProvider(provider).models.getSupportedModels();
-      const providerCatalog = readMergedCatalog(provider, predefined);
       const providerModel = await getCurrentActiveModel(provider, normalizedSessionId);
       const resolvedProviderModel = providerModel.model?.trim();
       // Adapters flag the built-in default they answer with when they know
@@ -569,7 +635,7 @@ export const createProviderModelsService = (dependencies: ProviderModelsServiceD
         return {
           provider,
           sessionId: normalizedSessionId,
-          model: resolvedProviderModel,
+          model: selectableModel(resolvedProviderModel),
           effort: recordedSelection?.effort ?? null,
           source: 'provider',
         };
@@ -578,7 +644,7 @@ export const createProviderModelsService = (dependencies: ProviderModelsServiceD
       return {
         provider,
         sessionId: normalizedSessionId,
-        model: normalizedRequestedModel || providerCatalog.DEFAULT,
+        model: selectableModel(normalizedRequestedModel || providerCatalog.DEFAULT),
         effort: recordedSelection?.effort ?? null,
         source: normalizedRequestedModel ? 'session' : 'default',
       };
@@ -588,13 +654,12 @@ export const createProviderModelsService = (dependencies: ProviderModelsServiceD
       return {
         provider,
         sessionId: null,
-        model: normalizedRequestedModel,
+        model: selectableModel(normalizedRequestedModel),
         effort: null,
         source: 'session',
       };
     }
 
-    const providerCatalog = await getProviderModels(provider);
     return {
       provider,
       sessionId: null,
@@ -615,15 +680,13 @@ export const createProviderModelsService = (dependencies: ProviderModelsServiceD
     sessionId: string | undefined,
     requestedModel?: string | null,
   ): Promise<string | undefined> => {
-    void provider;
     const normalizedRequestedModel = typeof requestedModel === 'string' ? requestedModel.trim() : '';
     const normalizedSessionId = sessionId?.trim();
-    if (!normalizedSessionId) {
-      return normalizedRequestedModel || undefined;
-    }
-
-    const recordedModel = readRecordedSessionSelection(normalizedSessionId)?.model;
-    return recordedModel || normalizedRequestedModel || undefined;
+    const recordedModel = normalizedSessionId ? readRecordedSessionSelection(normalizedSessionId)?.model : null;
+    const model = recordedModel || normalizedRequestedModel;
+    if (!model) return undefined;
+    const models = await getProviderModels(provider);
+    return findNewerModel(model, models.OPTIONS)?.value ?? model;
   };
 
   return {
