@@ -12,7 +12,7 @@ import { closeConnection, initializeDatabase, projectsDb, providerModelsDb, sess
 import providerRouter from '@/modules/providers/provider.routes.js';
 import { providerRegistry } from '@/modules/providers/provider.registry.js';
 import type { sessionsService } from '@/modules/providers/services/sessions.service.js';
-import type { IProvider, BackgroundTaskSummary, ProviderModelsDefinition, ProviderSessionModel, createApiSuccessResponse, WorkflowAgentActivity } from '@/shared/index.js';
+import type { IProvider, FetchHistoryResult, BackgroundTaskSummary, ProviderModelsDefinition, ProviderSessionModel, createApiSuccessResponse, WorkflowAgentActivity } from '@/shared/index.js';
 import { AppError, IS_PLATFORM } from '@/shared/index.js';
 
 async function withProviderServer(
@@ -1003,5 +1003,31 @@ test('a branch with an invalid transcript rolls back previously staged files', a
     assert.equal(await readFile(rootFile, 'utf8'), 'root transcript');
     assert.ok(sessionsDb.getSessionById('root'));
     assert.ok(sessionsDb.getSessionById('child'));
+  });
+});
+
+test('Claude history distinguishes a failed transcript read from an empty successful read', async () => {
+  await withProviderServer(async (baseUrl, workspacePath) => {
+    const sessionId = 'claude-history-recovery';
+    const transcriptPath = path.join(path.dirname(workspacePath), 'claude-history-recovery.jsonl');
+    sessionsDb.createSession(sessionId, 'claude', workspacePath, 'Edited conversation',
+      undefined, undefined, transcriptPath);
+    const url = `${baseUrl}/api/providers/sessions/${sessionId}/messages`;
+
+    const failed = await fetch(url);
+    assert.equal(failed.status, 500);
+    assert.deepEqual(await failed.json(), {
+      success: false,
+      error: { code: 'CLAUDE_HISTORY_READ_FAILED', message: 'Could not read Claude session history.' },
+    });
+
+    await writeFile(transcriptPath, '');
+    const empty = await fetch(url);
+    assert.equal(empty.status, 200);
+    const body = await empty.json() as { success: boolean; data: FetchHistoryResult };
+    assert.equal(body.success, true);
+    assert.deepEqual(body.data.messages, []);
+    assert.equal(body.data.total, 0);
+    assert.equal(body.data.hasMore, false);
   });
 });

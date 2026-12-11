@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ArrowDownIcon } from 'lucide-react';
 
@@ -13,6 +13,7 @@ import { readDraftText, writeDraftText } from '@/shared/chatDrafts';
 import type {
   ChatMessage,
   LLMProvider,
+  PendingPermissionRequest,
   Project,
   ProjectSession,
   QuoteReference,
@@ -85,6 +86,13 @@ function ChatInterface({
   const { tasksEnabled, isTaskMasterInstalled } = useTasksSettings();
   const { subscribe, sendMessageWithAck, isConnected } = useWebSocket();
   const { t } = useTranslation('chat');
+  // The composer and transcript share pending questions, including ones restored on subscription.
+  const [pendingPermissionRequests, setPendingPermissionRequests] = useState<PendingPermissionRequest[]>([]);
+  useEffect(() => {
+    setPendingPermissionRequests((previous) =>
+      previous.filter((request) => !request.sessionId || request.sessionId === selectedSession?.id),
+    );
+  }, [selectedSession?.id]);
   const processingSessions = useProcessingSessions();
   const {
     markSessionProcessing: onSessionProcessing,
@@ -120,6 +128,8 @@ function ChatInterface({
     setTokenBudget,
     visibleMessageCount,
     visibleMessages,
+    unreadIndex,
+    retryUnreadPage,
     loadEarlierMessages,
     revealMessage,
     revealQuoteSource,
@@ -144,6 +154,7 @@ function ChatInterface({
     externalMessageUpdate,
     newSessionTrigger,
     processingSessions,
+    pendingPermissionRequests,
     onSessionIdle,
     statusCheckSentAtRef,
     lastSeqRef,
@@ -159,8 +170,6 @@ function ChatInterface({
     currentProviderModel,
     currentProviderModelOptions,
     permissionMode,
-    pendingPermissionRequests,
-    setPendingPermissionRequests,
     availablePermissionModes,
     selectPermissionMode,
     cyclePermissionMode,
@@ -349,9 +358,10 @@ function ChatInterface({
       sessions: [{
         sessionId: selectedSession.id,
         lastSeq: lastSeqRef.current.get(selectedSession.id) ?? 0,
+        historyRevision: sessionStore.getSessionSlot(selectedSession.id)?._historyRevision ?? 0,
       }],
     });
-  }, [isActive, requestLatestMessages, selectedProject, selectedSession, sendMessage]);
+  }, [isActive, requestLatestMessages, selectedProject, selectedSession, sendMessage, sessionStore]);
 
   useChatRealtimeHandlers({
     isActive,
@@ -529,10 +539,14 @@ function ChatInterface({
     })));
   }, [currentProviderEffort, currentProviderModel, permissionMode, routeSessionId, scheduledSessionId, scheduleMessage, submitDraftAction]);
 
+  const viewedPermissionSessionId = routeSessionId ?? selectedSession?.id ?? currentSessionId;
+  const visiblePermissionRequests = useMemo(() => pendingPermissionRequests.filter(
+    (request) => request.sessionId === viewedPermissionSessionId,
+  ), [pendingPermissionRequests, viewedPermissionSessionId]);
   const permissionContextValue = useMemo(() => ({
-    pendingPermissionRequests,
+    pendingPermissionRequests: visiblePermissionRequests,
     handlePermissionDecision,
-  }), [pendingPermissionRequests, handlePermissionDecision]);
+  }), [visiblePermissionRequests, handlePermissionDecision]);
 
   // Lets markdown image paths in the transcript resolve against this project.
   const markdownWorkspaceValue = useMemo(() => ({
@@ -565,7 +579,7 @@ function ChatInterface({
   // Mirrors ChatComposer's own visibility check so the message pane can
   // reserve enough bottom space to keep the floating status tab from
   // overlapping the last message.
-  const hasActivityIndicator = Boolean(sessionActivity && pendingPermissionRequests.length === 0);
+  const hasActivityIndicator = Boolean(sessionActivity && visiblePermissionRequests.length === 0);
 
   const selectedProviderLabel =
     provider === 'cursor'
@@ -632,6 +646,8 @@ function ChatInterface({
               sessionMessagesCount={chatMessages.length}
               visibleMessageCount={visibleMessageCount}
               visibleMessages={visibleMessages}
+              unreadIndex={unreadIndex}
+              retryUnreadPage={retryUnreadPage}
               loadEarlierMessages={loadEarlierMessages}
               revealMessage={revealMessage}
               backgroundTasks={sessionActivity?.tasks}
@@ -677,7 +693,7 @@ function ChatInterface({
           )}
 
           <ChatComposer
-          pendingPermissionRequests={pendingPermissionRequests}
+          pendingPermissionRequests={visiblePermissionRequests}
           handlePermissionDecision={handlePermissionDecision}
           handleGrantToolPermission={handleGrantToolPermission}
           activity={sessionActivity}
