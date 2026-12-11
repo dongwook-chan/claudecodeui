@@ -234,13 +234,14 @@ export function useChatSessionState({
   const searchSelection = useMemo(() => {
     if (quoteSelection && quoteSelection.sessionId === selectedSession?.id) return quoteSelection;
     if (!selectedSession?.id || typeof searchSnippet !== 'string' || !searchSnippet) return null;
+    const target: SearchTarget = {
+      snippet: searchSnippet,
+      timestamp: typeof searchTimestamp === 'string' ? searchTimestamp : undefined,
+    };
     return {
       sessionId: selectedSession.id,
       requestId: searchRequestId,
-      target: {
-        snippet: searchSnippet,
-        timestamp: typeof searchTimestamp === 'string' ? searchTimestamp : undefined,
-      },
+      target,
     };
   }, [quoteSelection, selectedSession?.id, searchRequestId, searchSnippet, searchTimestamp]);
   // Full history belongs to the user's search selection. Effect restarts

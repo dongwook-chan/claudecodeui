@@ -27,8 +27,10 @@ vi.mock('@/modules/task-master', () => ({
 vi.mock('@/shared/context/SessionProtectionContext', () => ({
   useBusySessionIdSet: () => new Set(),
   useBackgroundSessionIdSet: () => new Set(),
+  useQueuedSessionIdSet: () => new Set(),
 }));
 vi.mock('@/shared/hooks/useVersionCheck', () => ({ useVersionCheck: () => ({}) }));
+vi.mock('@/shared/context/WebSocketContext', () => ({ useWebSocket: () => ({ subscribe: vi.fn() }) }));
 
 test('selecting the same hit after the sidebar remounts creates a new search request', () => {
   const onSessionSelect = vi.fn<(session: ProjectSession) => void>();

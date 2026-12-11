@@ -3,6 +3,9 @@ import assert from 'node:assert/strict';
 import { act, renderHook } from '@testing-library/react';
 import { afterEach, beforeEach, test, vi } from 'vitest';
 
+import { normalizedToChatMessages } from '@/modules/chat/hooks/useChatMessages';
+import { getMessageKeys } from '@/modules/chat/utils/messageKeys';
+import { mergeSideQuestions } from '@/modules/chat/utils/sideQuestions';
 import type { NormalizedMessage, Project, ProjectSession, SideQuestion } from '@/shared/types';
 
 /**
@@ -114,7 +117,6 @@ async function jumpToQuoteSource(options: {
     selectedSession: { id: SESSION } as ProjectSession,
     ws: null,
     sendMessage: vi.fn(),
-    resetStreamingState: vi.fn(),
     statusCheckSentAtRef: { current: new Map() },
     lastSeqRef: { current: new Map() },
     sessionStore: store as never,
@@ -122,13 +124,12 @@ async function jumpToQuoteSource(options: {
 
   // Every row the transcript could render, so the jump can land on any of them.
   const container = document.createElement('div');
-  const minutes = [
-    ...wholeTranscript.map((message) => message.timestamp),
-    ...(options.sideQuestions ?? []).map((item) => item.createdAt),
-  ];
-  for (const timestamp of new Set(minutes)) {
+  const transcript = mergeSideQuestions(normalizedToChatMessages(wholeTranscript), options.sideQuestions ?? [], {});
+  const messageKeys = getMessageKeys(transcript);
+  for (const message of transcript) {
     const row = document.createElement('div');
-    row.setAttribute('data-message-timestamp', String(timestamp));
+    row.dataset.messageKey = messageKeys.get(message);
+    row.dataset.messageTimestamp = String(message.timestamp);
     container.appendChild(row);
   }
   (result.current.scrollContainerRef as { current: HTMLDivElement | null }).current = container;
