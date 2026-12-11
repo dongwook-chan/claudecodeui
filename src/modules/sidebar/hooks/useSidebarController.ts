@@ -4,7 +4,7 @@ import type { TFunction } from 'i18next';
 import { api } from '@/shared/api';
 import { subscribeToUserPreferences } from '@/shared/userSettings';
 import { usePaletteOps } from '@/modules/command-palette';
-import type { ArchivedProjectListItem, ArchivedSessionListItem, ConversationProjectResult, ConversationSearchResults, LLMProvider, Project, ProjectSession, ProjectSortOrder, RecentConversationListItem, SearchProgress, ActiveSidebarRename, PendingSidebarDeletion, ServerEvent, SessionTitleSearchResult, SessionWithProvider, SidebarSearchMode, SidebarSessionSelection } from '@/shared/types';
+import type { ArchivedProjectListItem, ArchivedSessionListItem, ConversationProjectResult, ConversationSearchResults, LLMProvider, Project, ProjectSession, ProjectSortOrder, RecentConversationListItem, SearchProgress, ActiveSidebarRename, PendingSidebarDeletion, ServerEvent, SessionMoveResult, SessionTitleSearchResult, SessionWithProvider, SidebarSearchMode, SidebarSessionSelection } from '@/shared/types';
 import {
   filterProjects,
   getAllSessions,
@@ -70,6 +70,7 @@ type UseSidebarControllerArgs = {
   onRefresh: () => Promise<void> | void;
   onProjectSelect: (project: Project) => void;
   onSessionSelect: (session: ProjectSession) => void;
+  onSessionsMoved?: (result: SessionMoveResult) => Promise<void>;
   onSessionDelete?: (sessionId: string) => void;
   onLoadMoreSessions?: (projectId: string) => Promise<void> | void;
   // `projectId` is the DB-assigned identifier; callbacks use that post-migration.
@@ -94,6 +95,7 @@ export function useSidebarController({
   onRefresh,
   onProjectSelect,
   onSessionSelect,
+  onSessionsMoved,
   onSessionDelete,
   onLoadMoreSessions,
   onProjectDelete,
@@ -1384,6 +1386,27 @@ export function useSidebarController({
     [onSessionSelect, t],
   );
 
+  const moveSession = useCallback(
+    async (sessionId: string, sourceProjectId: string, targetProjectId: string) => {
+      try {
+        const response = await api.moveSession(sessionId, sourceProjectId, targetProjectId);
+        if (!response.ok) throw new Error('Session move request failed: ' + response.status);
+        const { data } = await response.json() as { data: SessionMoveResult };
+        await onSessionsMoved?.(data);
+        setExpandedProjects((previous) => (
+          previous.has(targetProjectId)
+            ? previous
+            : new Set(keepProjectsExpanded ? [...previous, targetProjectId] : [targetProjectId])
+        ));
+        void fetchArchivedSessions();
+      } catch (error) {
+        console.error('[Sidebar] Error moving session:', error);
+        alert(t('messages.moveSessionError'));
+      }
+    },
+    [fetchArchivedSessions, keepProjectsExpanded, onSessionsMoved, t],
+  );
+
   const collapseSidebar = useCallback(() => {
     setSidebarVisible(false);
   }, [setSidebarVisible]);
@@ -1429,7 +1452,7 @@ export function useSidebarController({
     toggleProject,
     handleSessionClick,
     forkSession,
-    toggleStarProject,
+    moveSession,    toggleStarProject,
     isProjectStarred,
     getProjectSessions,
     loadMoreSessionsForProject,

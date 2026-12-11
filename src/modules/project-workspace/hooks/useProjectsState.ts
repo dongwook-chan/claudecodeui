@@ -8,7 +8,7 @@ import type { ServerEvent,
   LLMProvider,
   LoadingProgress,
   Project,
-  ProjectSession,IsSessionProcessing } from '@/shared/types';
+  ProjectSession, SessionMoveResult, IsSessionProcessing } from '@/shared/types';
 import { mergeProjectSelectionMetadata } from '@/modules/project-workspace/utils/projectSelectionMetadata';
 import { readSelectedProvider } from '@/shared/selectedProvider';
 
@@ -46,6 +46,7 @@ type SessionUpsertedEvent = ServerEvent & {
 
 type FetchProjectsOptions = {
   showLoadingState?: boolean;
+  refreshSelectedSession?: boolean;
 };
 
 type RegisterOptimisticSessionArgs = {
@@ -492,6 +493,12 @@ export function useProjectsState({
    * same payload — the workspace header and document title.
    */
   const projectsRequestIdRef = useRef(0);
+  // A move invalidates page offsets in both projects. Keep the invalidations
+  // until a fresh list actually wins the request race.
+  const invalidatedSessionPages = useRef(new Set<string>());
+  const projectPageGenerations = useRef(new Map<string, number>());
+  const sessionLookupGeneration = useRef(0);
+  const sessionToResolveAfterRefresh = useRef<string | null>(null);
 
   useEffect(() => {
     sessionLookupRef.current = null;
@@ -534,7 +541,10 @@ export function useProjectsState({
     });
   }, []);
 
-  const fetchProjects = useCallback(async ({ showLoadingState = true }: FetchProjectsOptions = {}) => {
+  const fetchProjects = useCallback(async ({
+    showLoadingState = true,
+    refreshSelectedSession = false,
+  }: FetchProjectsOptions = {}) => {
     // Claimed before the request starts and read again in `finally`, so the
     // loading flag is only ever cleared by the response that actually wrote
     // `projects`.
@@ -545,17 +555,27 @@ export function useProjectsState({
         setIsLoadingProjects(true);
       }
       const response = await api.projects();
+      if (!response.ok) throw new Error('Project list request failed: ' + response.status);
       const projectData = (await response.json()) as Project[];
 
       if (projectsRequestIdRef.current !== requestId) {
         return;
       }
 
+      const invalidated = invalidatedSessionPages.current;
+      invalidatedSessionPages.current = new Set();
+      const pendingSessionId = sessionToResolveAfterRefresh.current;
+      sessionToResolveAfterRefresh.current = null;
+      const revalidateSession = pendingSessionId !== null && pendingSessionId === sessionIdRef.current;
+      if (revalidateSession) sessionLookupRef.current = null;
       setProjects((prevProjects) => {
         const projectsWithTaskMaster = mergeTaskMasterCache(projectData, prevProjects);
-        const mergedProjects = mergeExpandedSessionPages(prevProjects, projectsWithTaskMaster);
+        const cachedPages = invalidated.size > 0
+          ? prevProjects.filter((project) => !invalidated.has(project.projectId))
+          : prevProjects;
+        const mergedProjects = mergeExpandedSessionPages(cachedPages, projectsWithTaskMaster);
 
-        if (prevProjects.length === 0) {
+        if (prevProjects.length === 0 || revalidateSession) {
           return mergedProjects;
         }
 
@@ -583,6 +603,17 @@ export function useProjectsState({
           ? mergeProjectSelectionMetadata(previousProject, refreshedProject)
           : previousProject;
       });
+
+      if (refreshSelectedSession && !revalidateSession) {
+        const project = projectData.find((candidate) => candidate.projectId === selectedProjectRef.current?.projectId);
+        setSelectedSession((previous) => {
+          if (!previous || !project) return previous;
+          const fresh = project.sessions?.find((session) => session.id === previous.id);
+          if (!fresh) return previous;
+          const updated = { ...fresh, __provider: fresh.__provider ?? previous.__provider, __projectId: project.projectId };
+          return serialize(updated) === serialize(previous) ? previous : updated;
+        });
+      }
     } catch (error) {
       console.error('Error fetching projects:', error);
     } finally {
@@ -606,6 +637,26 @@ export function useProjectsState({
     // Keep chat view stable while still syncing sidebar/session metadata in background.
     await fetchProjects({ showLoadingState: false });
   }, [fetchProjects]);
+
+  const invalidateSessionPages = useCallback((projectIds: Iterable<string>) => {
+    for (const projectId of projectIds) {
+      invalidatedSessionPages.current.add(projectId);
+      const generations = projectPageGenerations.current;
+      generations.set(projectId, (generations.get(projectId) ?? 0) + 1);
+    }
+  }, []);
+
+  const handleSessionsMoved = useCallback(async (move: SessionMoveResult) => {
+    invalidateSessionPages([move.sourceProjectId, move.targetProjectId]);
+    const openSessionId = sessionIdRef.current;
+    if (openSessionId && move.sessionIds.includes(openSessionId)) {
+      // Resolve the open conversation again after the refreshed pages, even
+      // if it lives beyond the first page in its new project.
+      ++sessionLookupGeneration.current;
+      sessionToResolveAfterRefresh.current = openSessionId;
+    }
+    await refreshProjectsSilently();
+  }, [invalidateSessionPages, refreshProjectsSilently]);
 
   const registerOptimisticSession = useCallback(({
     sessionId: newSessionId,
@@ -754,7 +805,25 @@ export function useProjectsState({
       // from it until something else forces a refresh. Chat re-syncs itself on
       // this event; the sidebar has to as well.
       if (event.kind === 'websocket_reconnected') {
+        // A move while disconnected can invalidate any cached page offset.
+        invalidateSessionPages(projectsRef.current.map((project) => project.projectId));
+        ++sessionLookupGeneration.current;
+        sessionToResolveAfterRefresh.current = sessionIdRef.current ?? null;
         void refreshProjectsSilently();
+        return;
+      }
+
+      if (
+        event.kind === 'sessions_moved'
+        && typeof event.sourceProjectId === 'string'
+        && typeof event.targetProjectId === 'string'
+        && Array.isArray(event.sessionIds)
+      ) {
+        void handleSessionsMoved({
+          sourceProjectId: event.sourceProjectId,
+          targetProjectId: event.targetProjectId,
+          sessionIds: event.sessionIds,
+        });
         return;
       }
 
@@ -902,7 +971,7 @@ export function useProjectsState({
     };
 
     return subscribe(handleEvent);
-  }, [isSessionProcessing, markSessionAttention, navigate, refreshProjectsSilently, sessionId, subscribe]);
+  }, [handleSessionsMoved, invalidateSessionPages, isSessionProcessing, markSessionAttention, navigate, refreshProjectsSilently, sessionId, subscribe]);
 
   useEffect(() => {
     return () => {
@@ -929,20 +998,18 @@ export function useProjectsState({
         const normalizedSession = normalizeSessionProvider(match);
         const shouldUpdateProject = selectedProject?.projectId !== project.projectId;
         const shouldUpdateSession =
-          selectedSession?.id !== sessionId || selectedSession.__provider !== normalizedSession.__provider;
+          selectedSession?.id !== sessionId
+          || selectedSession.__provider !== normalizedSession.__provider
+          || selectedSession.__projectId !== project.projectId;
 
         if (shouldUpdateProject) {
           setSelectedProject(project);
         }
         if (shouldUpdateSession) {
-          setSelectedSession(normalizedSession);
+          setSelectedSession({ ...normalizedSession, __projectId: project.projectId });
         }
         return;
       }
-    }
-
-    if (selectedSession?.id === sessionId) {
-      return;
     }
 
     // Session id is in the URL but not present on any loaded project payload.
@@ -955,6 +1022,7 @@ export function useProjectsState({
       return;
     }
     sessionLookupRef.current = sessionId;
+    const lookupGeneration = sessionLookupGeneration.current;
 
     void (async () => {
       let details: SessionDetailsApiPayload['data'] | null = null;
@@ -969,7 +1037,7 @@ export function useProjectsState({
       }
 
       // The user navigated elsewhere while the lookup was in flight.
-      if (sessionIdRef.current !== sessionId) {
+      if (sessionIdRef.current !== sessionId || sessionLookupGeneration.current !== lookupGeneration) {
         return;
       }
 
@@ -1045,7 +1113,7 @@ export function useProjectsState({
           : resolvedSession,
       );
     })();
-  }, [navigate, sessionId, projects, selectedProject, selectedSession?.id, selectedSession?.__provider]);
+  }, [navigate, sessionId, projects, selectedProject, selectedSession?.id, selectedSession?.__provider, selectedSession?.__projectId]);
 
   const handleProjectSelect = useCallback(
     (project: Project) => {
@@ -1118,55 +1186,10 @@ export function useProjectsState({
     [clearSessionAttention, navigate],
   );
 
-  const handleSidebarRefresh = useCallback(async () => {
-    try {
-      const response = await api.projects();
-      const freshProjects = (await response.json()) as Project[];
-      const projectsWithTaskMaster = mergeTaskMasterCache(freshProjects, projects);
-      const mergedProjects = mergeExpandedSessionPages(projects, projectsWithTaskMaster);
-
-      setProjects((prevProjects) =>
-        projectsHaveChanges(prevProjects, mergedProjects) ? mergedProjects : prevProjects,
-      );
-
-      if (!selectedProject) {
-        return;
-      }
-
-      const refreshedProject = mergedProjects.find((project) => project.projectId === selectedProject.projectId);
-      if (!refreshedProject) {
-        return;
-      }
-
-      setSelectedProject((previousProject) => (
-        previousProject?.projectId === refreshedProject.projectId
-          ? mergeProjectSelectionMetadata(previousProject, refreshedProject)
-          : previousProject
-      ));
-
-      if (!selectedSession) {
-        return;
-      }
-
-      const refreshedSession = getProjectSessions(refreshedProject).find(
-        (session) => session.id === selectedSession.id,
-      );
-
-      if (refreshedSession) {
-        // Keep provider metadata stable when refreshed payload doesn't include __provider.
-        const normalizedRefreshedSession =
-          refreshedSession.__provider || !selectedSession.__provider
-            ? refreshedSession
-            : { ...refreshedSession, __provider: selectedSession.__provider };
-
-        if (serialize(normalizedRefreshedSession) !== serialize(selectedSession)) {
-          setSelectedSession(normalizedRefreshedSession);
-        }
-      }
-    } catch (error) {
-      console.error('Error refreshing sidebar:', error);
-    }
-  }, [projects, selectedProject, selectedSession]);
+  const handleSidebarRefresh = useCallback(
+    () => fetchProjects({ showLoadingState: false, refreshSelectedSession: true }),
+    [fetchProjects],
+  );
 
   /**
    * Persists a new title for one session and writes it onto both local copies
@@ -1231,6 +1254,8 @@ export function useProjectsState({
       return;
     }
 
+    if (invalidatedSessionPages.current.has(projectId)) return;
+    const generation = projectPageGenerations.current.get(projectId);
     const response = await api.projectSessions(projectId, {
       limit: 20,
       offset: loadedCount,
@@ -1249,6 +1274,7 @@ export function useProjectsState({
     }
 
     const sessionsPage = (await response.json()) as ProjectSessionPage;
+    if (generation !== projectPageGenerations.current.get(projectId)) return;
 
     setProjects((previousProjects) =>
       previousProjects.map((candidate) => {
@@ -1287,6 +1313,7 @@ export function useProjectsState({
       onProjectSelect: handleProjectSelect,
       onSessionSelect: handleSessionSelect,
       onNewSession: handleNewSession,
+      onSessionsMoved: handleSessionsMoved,
       onSessionDelete: handleSessionDelete,
       onLoadMoreSessions: loadMoreProjectSessions,
       onProjectDelete: handleProjectDelete,
@@ -1305,6 +1332,7 @@ export function useProjectsState({
       handleProjectDelete,
       handleProjectSelect,
       handleSessionDelete,
+      handleSessionsMoved,
       loadMoreProjectSessions,
       handleSessionSelect,
       handleSidebarRefresh,

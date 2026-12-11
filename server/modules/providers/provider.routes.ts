@@ -1122,6 +1122,22 @@ router.post(
 );
 
 router.post(
+  '/sessions/:sessionId/move',
+  asyncHandler(async (req: Request, res: Response) => {
+    const sessionId = parseSessionId(req.params.sessionId);
+    const sourceProjectId = typeof req.body?.sourceProjectId === 'string' ? req.body.sourceProjectId.trim() : '';
+    const targetProjectId = typeof req.body?.targetProjectId === 'string' ? req.body.targetProjectId.trim() : '';
+    if (!sourceProjectId || !targetProjectId) {
+      throw new AppError('Source and destination project IDs are required.', {
+        code: 'INVALID_SESSION_MOVE',
+        statusCode: 400,
+      });
+    }
+    res.json(createApiSuccessResponse(sessionsService.moveSessionById(sessionId, sourceProjectId, targetProjectId)));
+  }),
+);
+
+router.post(
   '/sessions/:sessionId/fork',
   asyncHandler(async (req: Request, res: Response) => {
     const sessionId = parseSessionId(req.params.sessionId);
