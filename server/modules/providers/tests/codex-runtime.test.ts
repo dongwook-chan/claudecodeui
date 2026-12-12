@@ -133,3 +133,45 @@ test('Codex isolates repeating SDK item IDs across executions and keeps one iden
   assert.notEqual(replies[0].id, replies[1].id);
   assert.ok(replies.every((row) => row.responseId === undefined));
 });
+
+test('Codex live response IDs are stable within an execution and distinct across executions', async (t) => {
+  const thread = {
+    id: 'native-thread',
+    async runStreamed() {
+      return { events: (async function* () {
+        yield { type: 'thread.started', thread_id: 'native-thread' };
+        yield { type: 'turn.started' };
+        yield { type: 'item.completed', item: { type: 'agent_message', id: 'item_0', text: 'Progress' } };
+        yield { type: 'item.completed', item: { type: 'agent_message', id: 'item_0', text: 'Progress' } };
+        yield { type: 'turn.completed' };
+      })() };
+    },
+  } as unknown as Thread;
+
+  t.mock.method(Codex.prototype, 'resumeThread', () => thread);
+  const sessions = new CodexSessionsProvider();
+  const context: ProviderRuntimeContext = {
+    resolveProviderSessionId: () => 'native-thread',
+    resolveResumeModel: async () => 'test-model',
+    getProviderModels: async () => ({ OPTIONS: [], DEFAULT: 'test-model' }),
+    normalizeMessage: (message, sessionId) => sessions.normalizeMessage(message, sessionId),
+    isProviderInstalled: async () => true,
+  };
+
+  const ids: string[] = [];
+  const writer = {
+    isWebSocketWriter: true,
+    send: (message: unknown) => {
+      const row = message as NormalizedMessage;
+      if (row.kind === 'text' && row.role === 'assistant') ids.push(row.id);
+    },
+  };
+  await codexRuntime.run('First', { sessionId: 'app-session' }, writer, context);
+  await codexRuntime.run('Second', { sessionId: 'app-session' }, writer, context);
+
+  assert.equal(ids.length, 4);
+  assert.match(ids[0], /^codex-live:[^:]+:item_0$/);
+  assert.equal(ids[0], ids[1]);
+  assert.equal(ids[2], ids[3]);
+  assert.notEqual(ids[0], ids[2]);
+});

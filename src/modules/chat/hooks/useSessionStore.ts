@@ -14,7 +14,11 @@ import type { LLMProvider, LocalEditReadPosition, NormalizedMessage, SessionRead
 import { classifyResponse, createCachedEditReadBoundary, getRetainedEditReadBoundary, getSessionReadSnapshot, reconcileSessionReadPositionAfterEdit } from '@/shared/utils';
 import { normalizedToChatMessages } from '@/modules/chat/hooks/useChatMessages';
 import { sideQuestionStore } from '@/modules/chat/hooks/useSideQuestions';
-import { removeOptimisticUserEchoes } from '@/modules/chat/utils/sessionMessageReconciliation';
+import {
+  isCodexLiveRow,
+  removeCodexAssistantEchoes,
+  removeOptimisticUserEchoes,
+} from '@/modules/chat/utils/sessionMessageReconciliation';
 import {
   hasReachedCachedTailTimeBoundary,
   mergeLatestServerPage,
@@ -291,13 +295,18 @@ function isAssistantTextEchoedInSameTurnOnServer(
 /**
  * After `finalizeStreaming`, the client holds a synthetic assistant `text` row
  * while the sessions API soon returns the same reply with a different id.
- * Those sit back-to-back in merged order and look like duplicate bubbles until
- * A persisted-tail refresh reconciles realtime. Collapse same-text assistant rows and
- * stream_placeholder → text when content matches.
+ * These can look like duplicate bubbles until a persisted-tail refresh.
+ * Codex has its own one-to-one reconciliation for same-text responses.
  */
 function dedupeAdjacentAssistantEchoes(merged: NormalizedMessage[]): NormalizedMessage[] {
   const out: NormalizedMessage[] = [];
+  const codexResponseIds = new Set<string>();
   for (const m of merged) {
+    if (m.provider === 'codex' && m.kind === 'text' && m.role === 'assistant') {
+      const responseId = m.responseId ?? m.id;
+      if (codexResponseIds.has(responseId)) continue;
+      codexResponseIds.add(responseId);
+    }
     const prev = out[out.length - 1];
     if (prev) {
       if (prev.kind === 'stream_delta' && m.kind === 'text' && m.role === 'assistant') {
@@ -314,6 +323,7 @@ function dedupeAdjacentAssistantEchoes(merged: NormalizedMessage[]): NormalizedM
         && prev.role === 'assistant'
         && m.role === 'assistant'
         && prev.responsePhase === m.responsePhase
+        && (prev.provider !== 'codex' || m.provider !== 'codex')
       ) {
         const ms = (m.content || '').trim();
         if (ms.length > 0 && ms === (prev.content || '').trim()) {
@@ -356,6 +366,9 @@ function pruneRealtimeSupersededByServer(
     }
 
     if (message.kind === 'text' && message.role === 'assistant') {
+      // Keep SDK row IDs in the bounded live buffer so a replay can't claim a
+      // second identical saved reply. The merge hides the matched SDK copies.
+      if (isCodexLiveRow(message)) return true;
       if (isAssistantTextEchoedInSameTurnOnServer(message, serverMessages, realtimeMessages)) {
         return false;
       }
@@ -393,12 +406,10 @@ function computeMerged(server: NormalizedMessage[], realtime: NormalizedMessage[
     return dedupeAdjacentAssistantEchoes(reconciledRealtime);
   }
 
-  const extra = reconciledRealtime.filter((message) => {
-    if (serverIds.has(message.id)) {
-      return false;
-    }
-    return true;
-  });
+  const extra = removeCodexAssistantEchoes(
+    server,
+    reconciledRealtime.filter((message) => !serverIds.has(message.id)),
+  );
 
   if (extra.length === 0) {
     return dedupeAdjacentAssistantEchoes(server);
@@ -960,7 +971,7 @@ export function useSessionStore() {
         : { ...msg, sessionId };
     // Codex SDK progress frames and their terminal frame share a namespaced
     // live row ID. The server assigns a new namespace for every execution.
-    const existingIndex = msg.provider === 'codex' && typeof msg.id === 'string' && msg.id.startsWith('codex-live:')
+    const existingIndex = isCodexLiveRow(normalizedMessage)
       ? slot.realtimeMessages.findIndex((row) => row.id === msg.id && row.kind === msg.kind)
       : -1;
     let updated = [...slot.realtimeMessages];
