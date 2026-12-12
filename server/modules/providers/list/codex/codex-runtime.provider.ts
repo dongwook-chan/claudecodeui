@@ -65,6 +65,9 @@ const CODEX_IMAGE_ONLY_PROMPT = 'Please analyze the attached image(s).';
  */
 const PROGRESSIVE_CODEX_ITEM_TYPES = new Set(['command_execution', 'mcp_tool_call', 'todo_list']);
 
+// Codex emits this advisory as a completed error item even when the turn succeeds.
+const INSTRUCTION_BUDGET_WARNING = /^Combined user instructions use \d+ bytes, above the \d+-byte `project_doc_max_bytes` setting\./;
+
 function readUsageNumber(value: unknown) {
   const parsed = Number(value);
   return Number.isFinite(parsed) ? parsed : 0;
@@ -497,6 +500,21 @@ async function queryCodex(
           }
 
           if (event.type === 'error' && /^Reconnecting\.\.\. \d+\/\d+\b/i.test(event.message)) continue;
+
+          if (
+            event.type === 'item.completed'
+            && event.item?.type === 'error'
+            && typeof event.item.message === 'string'
+            && INSTRUCTION_BUDGET_WARNING.test(event.item.message)
+          ) {
+            sendMessage(ws, createNormalizedMessage({
+              kind: 'warning',
+              content: event.item.message,
+              sessionId: capturedSessionId || sessionId || null,
+              provider: 'codex',
+            }));
+            continue;
+          }
 
           const transformed = transformCodexEvent(event, executionId);
 
