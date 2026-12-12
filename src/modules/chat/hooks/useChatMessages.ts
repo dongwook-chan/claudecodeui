@@ -616,9 +616,10 @@ export function normalizedToChatMessages(messages: NormalizedMessage[], turnComp
         break;
 
       case 'error':
+      case 'warning':
         converted.push({
-          type: 'error',
-          content: msg.content || 'Unknown error',
+          type: msg.kind,
+          content: msg.content || (msg.kind === 'error' ? 'Unknown error' : ''),
           timestamp: msg.timestamp,
           ...sharedMetadata,
         });
