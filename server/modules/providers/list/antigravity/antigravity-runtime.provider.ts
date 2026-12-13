@@ -5,6 +5,7 @@ import crossSpawn from 'cross-spawn';
 
 import { notifyRunFailed, notifyRunStopped } from '@/modules/notifications/index.js';
 import { AntigravityForkProvider } from '@/modules/providers/list/antigravity/antigravity-fork.provider.js';
+import { resolveAntigravityModelArgs } from '@/modules/providers/list/antigravity/antigravity-models.provider.js';
 import { antigravityRunBindings } from '@/modules/providers/services/antigravity-run-bindings.service.js';
 import { captureAntigravityTurnBoundary, isHistoricalAntigravityResultError } from '@/modules/providers/services/antigravity-turn-result.service.js';
 import type {
@@ -22,15 +23,21 @@ import {
   createNormalizedMessage,
   readObjectRecord,
   normalizeAntigravityTokenUsage,
+  parseAntigravityModelVariant,
+  normalizeAntigravityToolCall,
   resolveConfiguredCliExecutable,
   SIDE_CONVERSATION_DEVELOPER_INSTRUCTIONS,
   SIDE_CONVERSATION_BOUNDARY_PROMPT,
 } from '@/shared/index.js';
 
+import { AntigravityAcpPermissions, AntigravityAcpTurn, AntigravityAcpUnavailable } from './antigravity-acp.provider.js';
+
 type AntigravityProcess = ReturnType<typeof crossSpawn> & {
   aborted?: boolean;
+  cancelAcp?: () => void;
   exited?: boolean;
   killTimer?: ReturnType<typeof setTimeout>;
+  acpExitTimer?: ReturnType<typeof setTimeout>;
 };
 
 type AntigravitySpawn = (
@@ -41,6 +48,8 @@ type AntigravitySpawn = (
 type AntigravityRuntimeDependencies = {
   spawnProcess: AntigravitySpawn;
   abortTimeoutMs: number;
+  drainTimeoutMs: number;
+  sideQuestionTimeoutMs: number;
   forkProvider: Pick<AntigravityForkProvider, 'forkSideQuestion'>;
 };
 
@@ -82,17 +91,27 @@ function createAntigravityStdoutFilter(sendVisibleText: (text: string) => void) 
       pending = pending.slice(visible.length);
       if (visible) sendVisibleText(visible);
     },
-    finish() { pending = ''; },
+    finish() {
+      if (pending) sendVisibleText(pending);
+      pending = '';
+    },
   };
 }
+
+const ACP_MODE_BY_PERMISSION_MODE: Record<string, string> = {
+  default: 'default', acceptEdits: 'accept-edits', auto: 'auto', plan: 'plan',
+};
 
 /** Providers module runtime tests consume the native permission flag mapping. */
 export function resolveAntigravityPermissionArgs(permissionMode: unknown): string[] {
   switch (permissionMode) {
     case 'plan': return ['--mode', 'plan'];
     case 'acceptEdits': return ['--mode', 'accept-edits'];
+    case 'auto': return ['--mode', 'auto'];
     case 'bypassPermissions': return ['--dangerously-skip-permissions'];
-    default: return [];
+    // Native auto mode can approve edits; explicitly select review mode.
+    // https://antigravity.google/docs/cli/modes documents agentMode: ''.
+    default: return ['--settings', JSON.stringify({ agentMode: '', toolPermission: 'request-review' })];
   }
 }
 
@@ -106,7 +125,24 @@ function terminateAntigravityProcess(child: AntigravityProcess, timeoutMs: numbe
   child.kill('SIGTERM');
 }
 
-/** Runs one prompt using AGY's documented stdin/NDJSON protocol. */
+/** Surfaces policy denials even when the headless turn otherwise succeeded. */
+function reportDeniedActions(actions: unknown, writer: ProviderRuntimeWriter, sessionId: string): void {
+  if (!Array.isArray(actions) || actions.length === 0) return;
+  const names = new Set<string>();
+  for (const item of actions) {
+    const action = readObjectRecord(item);
+    const name = action && (readStringOption(action, 'display_name') ?? readStringOption(action, 'action'));
+    if (name) names.add(name.replace(/[\r\n]/g, ' ').slice(0, 100));
+    if (names.size >= 10) break;
+  }
+  const blocked = names.size ? `Antigravity blocked these actions: ${[...names].join(', ')}.` : 'Antigravity blocked one or more actions.';
+  writer.send(createNormalizedMessage({
+    kind: 'error', provider: 'antigravity', sessionId,
+    content: `${blocked} Headless runs automatically deny actions that require approval. Review the Antigravity permission rules, or run the chat in any mode except Bypass with an ACP-capable Antigravity CLI to approve individual actions.`,
+  }));
+}
+
+/** Runs one Antigravity prompt, with ACP approvals when the chat can receive them. */
 async function runAntigravity(
   command: string,
   options: AnyRecord,
@@ -115,6 +151,7 @@ async function runAntigravity(
   providerSessionId: string | null,
   dependencies: AntigravityRuntimeDependencies,
   activeProcesses: Map<string, AntigravityProcess>,
+  permissions: AntigravityAcpPermissions | null,
   startup: { aborted: boolean },
   releasePendingBinding: () => void,
   sideQuestion?: { signal: AbortSignal; agentName: string; projectPath: string },
@@ -133,22 +170,26 @@ async function runAntigravity(
     if (sideQuestion) return;
     if (terminalNotificationSent) return;
     terminalNotificationSent = true;
-    if (outcome.aborted || (outcome.code === 0 && !outcome.error)) {
-      notifyRunStopped({
-        userId: writer.userId ?? null, provider: 'antigravity', sessionId: fallbackSessionId,
-        sessionName: sessionSummary, stopReason: outcome.aborted ? 'aborted' : 'completed',
-      });
-    } else {
-      notifyRunFailed({
-        userId: writer.userId ?? null, provider: 'antigravity', sessionId: fallbackSessionId,
-        sessionName: sessionSummary,
-        error: outcome.error ?? `Antigravity CLI exited with code ${outcome.code ?? 'unknown'}`,
-      });
+    try {
+      if (outcome.aborted || (outcome.code === 0 && !outcome.error)) {
+        notifyRunStopped({
+          userId: writer.userId ?? null, provider: 'antigravity', sessionId: fallbackSessionId,
+          sessionName: sessionSummary, stopReason: outcome.aborted ? 'aborted' : 'completed',
+        });
+      } else {
+        notifyRunFailed({
+          userId: writer.userId ?? null, provider: 'antigravity', sessionId: fallbackSessionId,
+          sessionName: sessionSummary,
+          error: outcome.error ? new Error(outcome.error.message.slice(-STDERR_BUFFER_LIMIT)) : `Antigravity CLI exited with code ${outcome.code ?? 'unknown'}`,
+        });
+      }
+    } catch (error) {
+      console.error('[Antigravity] Terminal notification failed:', error);
     }
   };
   const reportError = (error: Error) => {
     writer.send(createNormalizedMessage({
-      kind: 'error', content: error.message,
+      kind: 'error', content: error.message.slice(-STDERR_BUFFER_LIMIT),
       sessionId: nativeSessionId ?? fallbackSessionId, provider: 'antigravity',
     }));
     writer.send(createCompleteMessage({
@@ -161,6 +202,7 @@ async function runAntigravity(
   try {
     resolvedModel = await context.resolveResumeModel(appSessionId ?? undefined, readStringOption(options, 'model'));
   } catch (error) {
+    if (startup.aborted || sideQuestion?.signal.aborted) return;
     const resolvedError = error instanceof Error ? error : new Error(String(error));
     reportError(resolvedError);
     throw resolvedError;
@@ -168,19 +210,22 @@ async function runAntigravity(
   if (startup.aborted || sideQuestion?.signal.aborted) return;
 
   const args = ['session', '--', '--input-format', 'stream-json', '--output-format', 'stream-json'];
+  const permissionMode = options.permissionMode;
+  const useDefaultPermissions = permissionMode !== 'plan' && permissionMode !== 'acceptEdits' && permissionMode !== 'bypassPermissions';
+  // Every mode except bypass can stop to ask, so it runs over ACP when the chat can show the prompt.
+  const acpMode = ACP_MODE_BY_PERMISSION_MODE[String(permissionMode)] ?? (permissionMode === 'bypassPermissions' ? null : 'default');
   if (providerSessionId) args.push('--conversation', providerSessionId);
-  if (resolvedModel) args.push('--model', resolvedModel);
-  const effort = readStringOption(options, 'effort');
+  const requestedEffort = readStringOption(options, 'effort');
+  let modelArgs: string[];
   try {
-    if (effort && effort !== 'default') {
-      const catalog = await context.getProviderModels();
-      const model = catalog.OPTIONS.find((option) => option.value === resolvedModel);
-      const allowed = model ? model.effort?.values.map((option) => option.value) ?? []
-        : ['low', 'medium', 'high', 'xhigh', 'max'];
-      if (allowed.includes(effort)) args.push('--effort', effort);
-      else if (allowed.length > 0) throw new Error(`Unsupported Antigravity effort: ${effort}`);
-    }
+    const effort = requestedEffort ?? context.readRecordedEffort?.(appSessionId ?? undefined);
+    // A legacy variant also needs catalog discovery when switching to Default.
+    modelArgs = effort && (effort !== 'default' || (resolvedModel && parseAntigravityModelVariant(resolvedModel)))
+      ? resolveAntigravityModelArgs(await context.getProviderModels(), resolvedModel, effort, !requestedEffort)
+      : resolvedModel ? ['--model', resolvedModel] : [];
+    args.push(...modelArgs);
   } catch (error) {
+    if (startup.aborted || sideQuestion?.signal.aborted) return;
     const resolvedError = error instanceof Error ? error : new Error(String(error));
     reportError(resolvedError);
     throw resolvedError;
@@ -192,25 +237,32 @@ async function runAntigravity(
     // https://antigravity.google/docs/permissions?tab=cli
     args.push('--agent', sideQuestion.agentName, '--add-dir', sideQuestion.projectPath,
       '--mode', 'plan', '--disable-slash-commands', '--settings', JSON.stringify({
-        toolPermission: 'strict',
+        toolPermission: 'request-review',
         permissions: {
-          allow: [], ask: [],
+          allow: [`read_file(${sideQuestion.projectPath.replace(/\\/g, '/')})`], ask: [],
           deny: ['write_file(*)', 'command(*)', 'unsandboxed(*)', 'mcp(*)', 'read_url(*)', 'execute_url(*)'],
         },
       }));
-  } else args.push(...resolveAntigravityPermissionArgs(options.permissionMode));
+  } else {
+    args.push(...resolveAntigravityPermissionArgs(permissionMode));
+    if (useDefaultPermissions) args.push('--dangerously-skip-permissions=false');
+  }
 
   const cliEnvironment = buildProviderCliEnv();
   if (process.env.AGY_CLI_PATH?.trim()) {
     cliEnvironment.AGYX_REAL_AGY = resolveConfiguredCliExecutable(process.env.AGY_CLI_PATH, 'agy');
   }
   const turnBoundary = captureAntigravityTurnBoundary(providerSessionId);
-  return new Promise((resolve, reject) => {
+  const prompt = appendFilesInputTag(appendImagesInputTag(command, options.images), options.files);
+  const runAttempt = (interactive: boolean): Promise<void> => new Promise((resolve, reject) => {
     let child: AntigravityProcess;
     try {
       child = dependencies.spawnProcess(
-        resolveConfiguredCliExecutable(process.env.AGYX_CLI_PATH, 'agyx'), args,
-        { cwd: workingDirectory, stdio: ['pipe', 'pipe', 'pipe'], env: cliEnvironment },
+        interactive
+          ? resolveConfiguredCliExecutable(process.env.AGY_CLI_PATH, 'agy')
+          : resolveConfiguredCliExecutable(process.env.AGYX_CLI_PATH, 'agyx'),
+        interactive ? ['acp', '--dangerously-skip-permissions=false'] : args,
+        { cwd: workingDirectory, stdio: ['pipe', 'pipe', 'pipe'], env: interactive ? buildProviderCliEnv() : cliEnvironment },
       );
     } catch (error) {
       const resolvedError = error instanceof Error ? error : new Error(String(error));
@@ -225,16 +277,27 @@ async function runAntigravity(
     };
     sideQuestion?.signal.addEventListener('abort', abortSideQuestion, { once: true });
     if (sideQuestion?.signal.aborted) abortSideQuestion();
+    let acp: AntigravityAcpTurn | undefined;
     let stderrBuffer = '';
     let stdoutBuffer = '';
     let settled = false;
     let failure: Error | null = null;
     let resultFailure: Error | null = null;
-    let sawResponseDelta = false;
+    let sawVisibleResponse = false;
+    let drainTimer: ReturnType<typeof setTimeout> | undefined;
+    let closing = false;
+    const sideDeadline = sideQuestion ? setTimeout(() => {
+      failure = new Error('Antigravity side question timed out.');
+      terminateAntigravityProcess(child, dependencies.abortTimeoutMs);
+    }, dependencies.sideQuestionTimeoutMs) : undefined;
+    sideDeadline?.unref();
     let sawResult = false;
+    let deniedActions: unknown;
+    let sawInit = false;
     const toolSteps = new Set<number>();
     const completedToolSteps = new Set<number>();
     const stdoutFilter = createAntigravityStdoutFilter((text) => {
+      sawVisibleResponse = true;
       for (const message of context.normalizeMessage(text, nativeSessionId ?? fallbackSessionId)) {
         writer.send(message);
       }
@@ -248,24 +311,43 @@ async function runAntigravity(
     const releaseProcess = () => {
       child.exited = true;
       clearTimeout(child.killTimer);
+      clearTimeout(child.acpExitTimer);
       // A delayed exit from an aborted run must not erase its replacement.
       if (activeProcesses.get(processKey) === child) activeProcesses.delete(processKey);
     };
-    child.once('exit', releaseProcess);
+    child.once('exit', (code) => {
+      clearTimeout(sideDeadline);
+      child.exited = true;
+      clearTimeout(child.killTimer);
+      clearTimeout(child.acpExitTimer);
+      // Descendants may inherit the pipes. Retain late-output suppression and
+      // ownership while allowing a bounded drain after the native owner exits.
+      drainTimer = setTimeout(() => {
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        child.stdin?.destroy();
+        finishProcess(code);
+      }, dependencies.drainTimeoutMs);
+    });
 
-    const readEvent = (line: string) => {
-      if (!line.trim() || child.aborted || failure) return;
-      const event = readObjectRecord(JSON.parse(line));
+    const readEvent = (event: AnyRecord | null) => {
+      if (child.aborted || failure || closing) return;
       const step = readObjectRecord(event?.step_update);
       const result = readObjectRecord(event?.result);
       const id = readStringOption(event ?? {}, 'conversation_id')
         ?? readStringOption(step ?? {}, 'conversation_id')
         ?? readStringOption(result ?? {}, 'conversation_id');
-      if (id) {
+      if (event?.event === 'init') {
+        if (!readStringOption(event, 'conversation_id')) throw new Error('Antigravity init event is missing its conversation id');
+        sawInit = true;
+      }
+      const terminalError = event?.event === 'result' && result?.status !== 'SUCCESS';
+      if (id && !terminalError) {
         if (!/^[a-zA-Z0-9_.:-]+$/.test(id) || (nativeSessionId && nativeSessionId !== id)) {
           throw new Error('Antigravity CLI reported an inconsistent conversation id');
         }
         if (!nativeSessionId) {
+          if (event?.event !== 'init') throw new Error('Antigravity CLI reported a conversation before init');
           nativeSessionId = id;
           announceAntigravityConversation(writer, id);
           releasePendingBinding();
@@ -273,7 +355,6 @@ async function runAntigravity(
       }
       if (event?.event === 'step_update' && step?.step_type === 'agent_response'
         && typeof step.text_delta === 'string') {
-        sawResponseDelta = true;
         stdoutFilter.write(step.text_delta);
       }
       if (event?.event === 'step_update' && step?.step_type === 'tool' && Number.isSafeInteger(step.step_index)) {
@@ -283,10 +364,10 @@ async function runAntigravity(
         const toolId = `${resultId}-call`;
         if (tool && !toolSteps.has(index)) {
           toolSteps.add(index);
+          const toolName = readStringOption(tool, 'name') ?? readStringOption(step, 'tool_name') ?? 'Antigravity Tool';
           writer.send(createNormalizedMessage({
             id: toolId, kind: 'tool_use', provider: 'antigravity', sessionId: nativeSessionId ?? fallbackSessionId,
-            toolId, toolName: readStringOption(tool, 'name') ?? readStringOption(step, 'tool_name') ?? 'Antigravity Tool',
-            toolInput: tool.parameters ?? {},
+            toolId, ...normalizeAntigravityToolCall(toolName, tool.parameters, 'live'),
           }));
         }
         if (tool && step.state === 'DONE' && !completedToolSteps.has(index)) {
@@ -306,13 +387,21 @@ async function runAntigravity(
       }));
       if (event?.event === 'result' && result) {
         sawResult = true;
+        deniedActions = result.denied_actions ?? event.denied_actions;
         if (result.status !== 'SUCCESS') {
           resultFailure = new Error(readStringOption(result, 'error') ?? `Antigravity CLI returned ${String(result.status)}`);
           failure = resultFailure;
-        } else if (!sawResponseDelta && typeof result.response === 'string') {
-          stdoutFilter.write(result.response);
+        } else if (typeof result.response === 'string') {
+          stdoutFilter.finish();
+          if (!sawVisibleResponse) stdoutFilter.write(result.response);
         }
       }
+    };
+    const readLine = (line: string) => {
+      if (!line.trim() || child.aborted || failure || closing) return;
+      const event = readObjectRecord(JSON.parse(line));
+      if (acp && event) acp.receive(event);
+      else readEvent(event);
     };
     const readStdout = (chunk: string, finish = false) => {
       stdoutBuffer += chunk;
@@ -321,10 +410,10 @@ async function runAntigravity(
         if (newline > STREAM_LINE_LIMIT) throw new Error('Antigravity CLI output record exceeds the size limit');
         const line = stdoutBuffer.slice(0, newline);
         stdoutBuffer = stdoutBuffer.slice(newline + 1);
-        readEvent(line);
+        readLine(line);
       }
       if (stdoutBuffer.length > STREAM_LINE_LIMIT) throw new Error('Antigravity CLI output record exceeds the size limit');
-      if (finish && stdoutBuffer) { readEvent(stdoutBuffer); stdoutBuffer = ''; }
+      if (finish && stdoutBuffer) { readLine(stdoutBuffer); stdoutBuffer = ''; }
     };
     child.stdout?.setEncoding('utf8');
     child.stdout?.on('data', (data: string) => {
@@ -340,13 +429,20 @@ async function runAntigravity(
       stderrBuffer = (stderrBuffer + data).slice(-STDERR_BUFFER_LIMIT);
     });
     child.once('error', (error) => {
-      failure = error;
+      failure = (error as NodeJS.ErrnoException).code === 'ENOENT'
+        ? new Error('Antigravity CLI is not installed. Install it from https://antigravity.google/cli/install.sh')
+        : error;
       // Node follows spawn errors with close. Retain the process until then.
     });
-    child.once('close', (code) => {
+    const finishProcess = (code: number | null) => {
+      if (closing) return;
+      clearTimeout(drainTimer);
+      clearTimeout(sideDeadline);
       sideQuestion?.signal.removeEventListener('abort', abortSideQuestion);
       releaseProcess();
       if (child.aborted) {
+        acp?.finish();
+        closing = true;
         notifyTerminalState({ aborted: true });
         settle();
         return;
@@ -354,19 +450,36 @@ async function runAntigravity(
       try { readStdout('', true); }
       catch (error) { failure = error instanceof Error ? error : new Error(String(error)); }
       stdoutFilter.finish();
+      reportDeniedActions(deniedActions, writer, nativeSessionId ?? fallbackSessionId);
+      closing = true;
+      acp?.finish();
       void (async () => {
+        if (acp && !acp.submitted && (failure instanceof AntigravityAcpUnavailable
+          || (!failure && /(?:(?:unknown|unrecognized|unsupported) (?:command|subcommand)|unexpected (?:positional )?argument).*\bacp\b/i.test(stderrBuffer)))) {
+          settle(new AntigravityAcpUnavailable('Antigravity ACP is unavailable.'));
+          return;
+        }
+        // Even an ACP method error cannot authorize replay after prompt submission.
+        if (failure instanceof AntigravityAcpUnavailable) failure = new Error(failure.message);
         // Some CLI versions reuse an old native error after a successful resumed
         // turn. Only reconcile a clean process exit with fresh final-answer
         // storage evidence; partial output and new failures remain failures.
-        if (code === 0 && sawResponseDelta && failure && failure === resultFailure
+        if (!acp && code === 0 && sawVisibleResponse && failure && failure === resultFailure
           && isHistoricalAntigravityResultError(turnBoundary, failure.message)) {
           failure = null;
         }
-        if (!failure && code === 0 && (!nativeSessionId || !sawResult)) {
-          failure = new Error('Antigravity CLI did not report a conversation id and result; a CLI with stream-json support is required');
+        if (!failure && code === 0 && (!nativeSessionId || !sawInit || !sawResult)) {
+          failure = new Error(acp
+            ? 'Antigravity ACP exited before returning a session and prompt result.'
+            : 'Antigravity CLI did not report an init conversation id and result; a CLI with stream-json support is required');
         }
         if (!failure && code !== 0) {
           const installed = code === 127 || code === null ? await context.isProviderInstalled() : true;
+          if (startup.aborted) {
+            notifyTerminalState({ aborted: true });
+            settle();
+            return;
+          }
           failure = new Error(!installed
             ? 'Antigravity CLI is not installed. Install it from https://antigravity.google/cli/install.sh'
             : `Antigravity CLI exited with code ${code ?? 'unknown'}${stderrBuffer.trim() ? `: ${stderrBuffer.trim()}` : ''}`);
@@ -382,25 +495,72 @@ async function runAntigravity(
           settle();
         }
       })().catch((error) => {
+        if (startup.aborted) { notifyTerminalState({ aborted: true }); settle(); return; }
         const resolvedError = error instanceof Error ? error : new Error(String(error));
         reportError(resolvedError);
         settle(resolvedError);
       });
-    });
+    };
+    child.once('close', finishProcess);
     // JSON stdin preserves multiline/leading-dash prompts and keeps them out of argv.
-    child.stdin?.on('error', (error) => { failure = error; });
-    const prompt = appendFilesInputTag(appendImagesInputTag(command, options.images), options.files);
-    child.stdin?.end(`${JSON.stringify({ event: 'user', message: { content: prompt } })}\n`);
+    child.stdin?.on('error', (error) => {
+      failure ??= error;
+      terminateAntigravityProcess(child, dependencies.abortTimeoutMs);
+    });
+    if (interactive && appSessionId && permissions) {
+      // Use the same native selection if ACP later falls back to stream-json.
+      const [, model, , effort] = modelArgs;
+      const endAcpInput = () => {
+        if (child.exited || child.acpExitTimer) return;
+        child.acpExitTimer = setTimeout(
+          () => terminateAntigravityProcess(child, dependencies.abortTimeoutMs),
+          dependencies.abortTimeoutMs,
+        );
+        child.acpExitTimer.unref();
+        child.stdin?.end();
+      };
+      acp = new AntigravityAcpTurn({
+        cwd: workingDirectory, appSessionId, providerSessionId, model, effort, mode: acpMode ?? 'default',
+        prompt, permissions, onEvent: readEvent,
+        onPermission: (event) => writer.send(createNormalizedMessage({
+          ...event, provider: 'antigravity', sessionId: nativeSessionId ?? fallbackSessionId,
+        })),
+        onFailure: (error) => {
+          failure ??= error;
+          terminateAntigravityProcess(child, dependencies.abortTimeoutMs);
+        },
+        send: (message) => {
+          if (!child.exited && child.stdin?.writable) child.stdin.write(`${JSON.stringify(message)}\n`);
+        },
+        end: endAcpInput,
+      });
+      child.cancelAcp = () => {
+        acp?.cancel();
+        endAcpInput();
+      };
+      acp.start();
+    } else {
+      child.stdin?.end(`${JSON.stringify({ event: 'user', message: { content: prompt } })}\n`);
+    }
   });
+
+  const interactive = Boolean(permissions && appSessionId && writer.isWebSocketWriter && acpMode);
+  try {
+    await runAttempt(interactive);
+  } catch (error) {
+    if (!interactive || !(error instanceof AntigravityAcpUnavailable)) throw error;
+    if (!startup.aborted) await runAttempt(false);
+  }
 }
 
 /** Providers registry and runtime tests consume this adapter with injectable subprocesses. */
 export function createAntigravityRuntime(overrides: Partial<AntigravityRuntimeDependencies> = {}): IProviderRuntime {
   const dependencies = {
-    spawnProcess: crossSpawn as AntigravitySpawn, abortTimeoutMs: 3000,
+    spawnProcess: crossSpawn as AntigravitySpawn, abortTimeoutMs: 3000, drainTimeoutMs: 3000, sideQuestionTimeoutMs: 120_000,
     forkProvider: new AntigravityForkProvider(), ...overrides,
   };
   const activeProcesses = new Map<string, AntigravityProcess>();
+  const permissions = new AntigravityAcpPermissions();
   const startups = new Map<string, { aborted: boolean }>();
   return {
     askSideQuestion: async (request, sink, context): Promise<SideQuestionOutcome> => {
@@ -417,6 +577,7 @@ export function createAntigravityRuntime(overrides: Partial<AntigravityRuntimeDe
           jsonlPath: path.join(os.homedir(), '.gemini', 'antigravity-cli', 'brain',
             request.providerSessionId, '.system_generated', 'logs', 'transcript.jsonl'),
           projectPath: request.projectPath ?? process.cwd(),
+          signal: request.signal,
         });
         if (request.signal.aborted) throw new Error('The side question was dismissed.');
         const prompt = `${SIDE_CONVERSATION_DEVELOPER_INSTRUCTIONS}\n\n${SIDE_CONVERSATION_BOUNDARY_PROMPT}\n\n`
@@ -433,8 +594,12 @@ export function createAntigravityRuntime(overrides: Partial<AntigravityRuntimeDe
               sink.delta(message.content);
             }
           },
-        }, { ...context, resolveResumeModel: async () => model }, fork.providerSessionId,
-        dependencies, new Map(), { aborted: false }, () => {}, {
+        }, {
+          ...context,
+          resolveResumeModel: async () => model,
+          readRecordedEffort: () => context.readRecordedEffort?.(request.appSessionId),
+        }, fork.providerSessionId,
+        dependencies, new Map(), null, { aborted: false }, () => {}, {
           signal: request.signal, agentName: fork.agentName, projectPath: request.projectPath ?? process.cwd(),
         });
         outcome = request.signal.aborted
@@ -460,17 +625,19 @@ export function createAntigravityRuntime(overrides: Partial<AntigravityRuntimeDe
       if (appSessionId) startups.set(appSessionId, startup);
       try {
         await runAntigravity(command, options, writer, context,
-          providerSessionId, dependencies, activeProcesses, startup, releasePendingBinding);
+          providerSessionId, dependencies, activeProcesses, permissions, startup, releasePendingBinding);
       } finally {
         releasePendingBinding();
         if (appSessionId && startups.get(appSessionId) === startup) startups.delete(appSessionId);
       }
     },
+    permissions,
     abort: (sessionId) => {
       const child = activeProcesses.get(sessionId);
       if (child) {
         child.aborted = true;
-        terminateAntigravityProcess(child, dependencies.abortTimeoutMs);
+        if (child.cancelAcp) child.cancelAcp();
+        else terminateAntigravityProcess(child, dependencies.abortTimeoutMs);
         return true;
       }
       const startup = startups.get(sessionId);

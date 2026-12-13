@@ -8,7 +8,7 @@ import type { Construct } from 'micromark-util-types';
 import type {} from 'remark-parse';
 
 import { MCP_ELICITATION_TOOL_NAME, PLUGIN_TRANSLATION_KEYS } from '@/shared/constants';
-import type { ChatMessage, LocalEditReadPosition, Plugin, Project, ProjectSession, QuickSettingsTab, ResponseKind, ServerEvent, SessionReadPosition, SessionReadSnapshot, SlashCommand } from '@/shared/types';
+import type { ChatMessage, LocalEditReadPosition, NormalizedMessage, Plugin, Project, ProjectSession, QuickSettingsTab, ResponseKind, ServerEvent, SessionReadPosition, SessionReadSnapshot, SlashCommand } from '@/shared/types';
 
 //----------------- MARKDOWN MATH ------------
 
@@ -1117,4 +1117,20 @@ function responseReadPosition(
       length: prefix.length,
     } : undefined,
   };
+}
+
+//----------------- ASSISTANT STREAM OWNERSHIP ------------
+/**
+ * Chat realtime handling and its message store use native identity to match a
+ * final to its transient stream. Legacy transports without reply IDs retain
+ * their single-stream behavior; explicit parent or block mismatches never match.
+ */
+export function matchesAssistantStreamOwner(
+  stream: Pick<NormalizedMessage, 'assistantReplyId' | 'assistantBlockIndex' | 'parentToolUseId'>,
+  event: Pick<NormalizedMessage, 'assistantReplyId' | 'assistantBlockIndex' | 'parentToolUseId'>,
+): boolean {
+  return (stream.parentToolUseId ?? null) === (event.parentToolUseId ?? null)
+    && (!stream.assistantReplyId || !event.assistantReplyId || stream.assistantReplyId === event.assistantReplyId)
+    && (stream.assistantBlockIndex === undefined || event.assistantBlockIndex === undefined
+      || stream.assistantBlockIndex === event.assistantBlockIndex);
 }

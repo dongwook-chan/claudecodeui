@@ -71,7 +71,7 @@ for (const providerConversationId of [null, 'agy-conversation-id']) {
       provider: 'antigravity',
     }));
     const command = shellArguments.join(' ');
-    assert.match(command, providerConversationId ? /agy --conversation "agy-conversation-id"/ : /agy/);
+    assert.match(command, providerConversationId ? /'?agy'? --conversation "agy-conversation-id"/ : /agy/);
     assert.doesNotMatch(command, /undefined/);
     pty.emitExit();
   });

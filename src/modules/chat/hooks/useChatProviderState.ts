@@ -30,6 +30,17 @@ const toProviderEffortOptions = (
   values: readonly string[],
 ): NonNullable<ProviderModelOption['effort']>['values'] => values.map((value) => ({ value }));
 
+/** Saved selections may still contain the native ID of a level in a reasoning family. */
+const findModelOption = (catalog: ProviderModelsDefinition, model: string): ProviderModelOption | null => (
+  catalog.OPTIONS.find((option) => option.value === model)
+  ?? catalog.OPTIONS.find((option) => option.effort?.values.some((level) => level.modelId === model))
+  ?? null
+);
+
+const storedVariantEffort = (option: ProviderModelOption | null, model: string): string | undefined => (
+  option?.value !== model ? option?.effort?.values.find((level) => level.modelId === model)?.value : undefined
+);
+
 const FALLBACK_DEFAULT_MODEL: Record<LLMProvider, string> = {
   claude: 'default',
   cursor: 'gpt-5.3-codex',
@@ -38,7 +49,7 @@ const FALLBACK_DEFAULT_MODEL: Record<LLMProvider, string> = {
   // any other model runs on the CLI's fallback metadata.
   codex: 'gpt-5.6-sol',
   opencode: 'anthropic/claude-sonnet-4-5',
-  antigravity: 'gemini-3.8-flash-medium',
+  antigravity: 'gemini-3.8-flash',
 };
 
 const PROVIDERS: LLMProvider[] = ['claude', 'cursor', 'codex', 'opencode', 'antigravity'];
@@ -196,7 +207,7 @@ export function useChatProviderState({
   });
   const [providerEfforts, setProviderEfforts] = useState<Partial<Record<LLMProvider, string>>>(() => {
     return PROVIDERS.reduce<Partial<Record<LLMProvider, string>>>((acc, targetProvider) => {
-      acc[targetProvider] = localStorage.getItem(`${targetProvider}-effort`) || DEFAULT_EFFORT_VALUE;
+      acc[targetProvider] = localStorage.getItem(`${targetProvider}-effort`) || undefined;
       return acc;
     }, {});
   });
@@ -330,10 +341,10 @@ export function useChatProviderState({
     const saved = localStorage.getItem(storageKey);
     const stored = saved ? selectableCatalogModel(saved, def) : null;
     current = selectableCatalogModel(current, def);
-    if (stored && def.OPTIONS.some((o) => o.value === stored)) {
+    if (stored && findModelOption(def, stored)) {
       return stored;
     }
-    if (current && def.OPTIONS.some((o) => o.value === current)) {
+    if (current && findModelOption(def, current)) {
       return current;
     }
     return def.DEFAULT;
@@ -348,7 +359,7 @@ export function useChatProviderState({
       return null;
     }
 
-    return definition.OPTIONS.find((option) => option.value === model) ?? null;
+    return findModelOption(definition, model);
   }, [providerModelCatalog]);
 
   const getEffortOptionsForModel = useCallback((
@@ -614,7 +625,7 @@ export function useChatProviderState({
     ? selectableCatalogModel(savedProjectModel, providerModelCatalog[provider])
     : null;
   const projectModel = latestProjectModel
-    && providerModelCatalog[provider]?.OPTIONS.some((option) => option.value === latestProjectModel)
+    && getModelOption(provider, latestProjectModel)
     ? latestProjectModel
     : null;
   const projectEffort = projectModel ? activeProjectSelection?.effort ?? null : null;
@@ -893,10 +904,22 @@ export function useChatProviderState({
   // The open session's model wins over the per-provider default, so switching
   // sessions shows (and sends) what each session actually runs with. What it
   // has not recorded comes from the project's latest session.
-  const currentProviderModel = sessionModel ?? projectModel ?? providerModels[provider];
-  const displayedProviderModels = useMemo(() => (
-    projectModel ? { ...providerModels, [provider]: projectModel } : providerModels
-  ), [projectModel, provider, providerModels]);
+  const storedModel = sessionModel ?? projectModel ?? providerModels[provider];
+  const modelOption = getModelOption(provider, storedModel);
+  const currentProviderModel = modelOption?.value ?? storedModel;
+  const variantEffort = storedVariantEffort(modelOption, storedModel);
+  const sessionVariantEffort = sessionModel ? variantEffort : undefined;
+  const inheritedEffort = !sessionModel && projectModel && variantEffort
+    ? variantEffort
+    : providerEfforts[provider] ?? variantEffort;
+  const displayedProviderModels = useMemo(() => {
+    const antigravityModel = getModelOption('antigravity', providerModels.antigravity)?.value ?? providerModels.antigravity;
+    return {
+      ...providerModels,
+      antigravity: antigravityModel,
+      ...(projectModel ? { [provider]: getModelOption(provider, projectModel)?.value ?? projectModel } : {}),
+    };
+  }, [getModelOption, projectModel, provider, providerModels]);
   const currentProviderEffortOptions = useMemo(() => {
     return getEffortOptionsForModel(provider, currentProviderModel);
   }, [currentProviderModel, getEffortOptionsForModel, provider]);
@@ -905,16 +928,18 @@ export function useChatProviderState({
       provider,
       currentProviderModel,
       activeSessionSelection?.effort
+        ?? sessionVariantEffort
         ?? projectEffort
-        ?? providerEfforts[provider]
+        ?? inheritedEffort
         ?? DEFAULT_EFFORT_VALUE,
     );
   }, [
-    projectEffort,
     activeSessionSelection?.effort,
+    sessionVariantEffort,
+    projectEffort,
+    inheritedEffort,
     currentProviderModel,
     provider,
-    providerEfforts,
     reconcileStoredEffort,
   ]);
 

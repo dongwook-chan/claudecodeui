@@ -1102,14 +1102,12 @@ export function getOpenCodeDatabasePath(): string {
 }
 
 /**
- * Decodes an OpenCode text payload that was persisted as a JSON string literal.
+ * Unwraps one complete JSON string literal, preserving all other input.
  *
- * OpenCode can store the first user prompt (and other text parts) as `"hello"`
- * instead of `hello`. Used by both the OpenCode session reader (transcript
- * history) and the OpenCode synchronizer (session titling) so a session name or
- * message body never surfaces with surrounding quote characters. Only fully
- * quoted, valid JSON string literals are unwrapped; ordinary prose that merely
- * happens to start/end with a quote is returned untouched.
+ * OpenCode history and session titles may serialize text parts this way.
+ * Antigravity transcript arguments use the same encoding. Use this only when
+ * the source can contain serialized fields, since literal quotes in raw text
+ * can otherwise look like an encoded value.
  */
 export function unwrapJsonStringLiteral(value: string): string {
   const trimmed = value.trim();
@@ -1260,13 +1258,17 @@ export async function findFilesRecursivelyModifiedAfter(
         continue;
       }
 
-      const fileStat = await stat(fullPath);
-      if (fileStat.mtime > lastScanAt) {
-        fileList.push(fullPath);
+      try {
+        const fileStat = await stat(fullPath);
+        if (fileStat.mtime > lastScanAt) fileList.push(fullPath);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
       }
     }
-  } catch {
-    // Missing provider folders are expected in first-run or partial setups.
+  } catch (error) {
+    // A disappeared provider directory is empty; unexpected errors must not
+    // advance the caller's durable scan cursor over unprocessed transcripts.
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
   }
 
   return fileList;
@@ -1464,6 +1466,7 @@ function readEnvValue(env: NodeJS.ProcessEnv, key: string): string | undefined {
 }
 
 function getPathEnvKey(env: NodeJS.ProcessEnv): string {
+  if (os.platform() !== 'win32') return 'PATH';
   return Object.keys(env).find((key) => key.toLowerCase() === 'path') || 'PATH';
 }
 
@@ -1486,6 +1489,7 @@ function getUserExecutablePathCandidates(env: NodeJS.ProcessEnv): string[] {
   const appData = readEnvValue(env, 'APPDATA');
 
   return [
+    os.platform() === 'win32' && npmPrefix ? npmPrefix : '',
     npmPrefix ? path.join(npmPrefix, 'bin') : '',
     appData ? path.join(appData, 'npm') : '',
     os.platform() === 'win32' ? path.join(home, 'AppData', 'Roaming', 'npm') : '',
@@ -1529,7 +1533,7 @@ export function buildProviderCliEnv(env: NodeJS.ProcessEnv = process.env): NodeJ
 export function runProviderCliCommand(
   command: string,
   args: string[],
-  options: { env?: NodeJS.ProcessEnv; timeoutMs?: number } = {},
+  options: { env?: NodeJS.ProcessEnv; timeoutMs?: number; cwd?: string } = {},
 ): Promise<{
   exitCode: number | null;
   signal: NodeJS.Signals | null;
@@ -1541,11 +1545,15 @@ export function runProviderCliCommand(
     let stdout = '';
     let stderr = '';
     let settled = false;
+    let deadline: NodeJS.Timeout | undefined;
+    let escalation: NodeJS.Timeout | undefined;
+    let timedOut = false;
 
     const child = crossSpawn(command, args, {
+      cwd: options.cwd,
       env: options.env ?? buildProviderCliEnv(),
       stdio: ['ignore', 'pipe', 'pipe'],
-      timeout: options.timeoutMs,
+      windowsHide: true,
     });
 
     const finish = (
@@ -1558,9 +1566,25 @@ export function runProviderCliCommand(
       }
 
       settled = true;
-      resolve({ exitCode, signal, stdout, stderr, error });
+      clearTimeout(deadline);
+      clearTimeout(escalation);
+      resolve({ exitCode: timedOut ? null : exitCode, signal, stdout, stderr,
+        error: timedOut ? Object.assign(new Error(`CLI probe timed out after ${options.timeoutMs}ms`), { code: 'ETIMEDOUT' }) : error });
     };
 
+    if (options.timeoutMs !== undefined) {
+      deadline = setTimeout(() => {
+        timedOut = true;
+        child.kill('SIGTERM');
+        escalation = setTimeout(() => {
+          child.kill('SIGKILL');
+          // Inherited pipes must not extend the request's bounded deadline.
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+          finish(null, 'SIGKILL', null);
+        }, 250);
+      }, options.timeoutMs);
+    }
     child.stdout?.setEncoding('utf8');
     child.stdout?.on('data', (chunk: string) => {
       stdout += chunk;
@@ -1650,7 +1674,8 @@ export const terminalTextStyles = {
  * `major.minor.patch` token with any `-prerelease` or `+build` suffix, or null
  * when the text has none.
  */
-function parseCliVersion(output: string): string | null {
+/** Auth adapters and synchronous installation probes share CLI version parsing. */
+export function parseCliVersion(output: string): string | null {
   const match = stripAnsiSequences(output).match(/\d+\.\d+\.\d+(?:[-+][0-9A-Za-z][0-9A-Za-z.+-]*)?/);
   return match ? match[0] : null;
 }
@@ -1678,6 +1703,7 @@ export function probeCliVersion(command: string, args: string[] = ['--version'],
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'ignore'],
     timeout: 5000,
+    killSignal: 'SIGKILL',
     windowsHide: true,
   });
 
@@ -1877,8 +1903,10 @@ export function parseLinuxExclusiveFileLocks(contents: string): Map<string, numb
  * Providers' AGY history and snapshot readers use this strict protobuf wire
  * decoder. It preserves repeated fields and unknown length-delimited bytes;
  * it rejects truncated/unsupported wire types instead of guessing a boundary.
+ * Snapshot readers may validate field-specific wire types before values lose
+ * their wire identity; other history readers retain the existing value API.
  */
-export function readProtobufFields(payload: Buffer): Map<number, Array<bigint | Buffer>> {
+export function readProtobufFields(payload: Buffer, validateWireType?: (field: number, wire: number) => void): Map<number, Array<bigint | Buffer>> {
   const fields = new Map<number, Array<bigint | Buffer>>();
   let offset = 0;
   const varint = (): bigint => {
@@ -1896,6 +1924,7 @@ export function readProtobufFields(payload: Buffer): Map<number, Array<bigint | 
     const field = Number(key >> 3n);
     const wire = Number(key & 7n);
     if (field < 1 || field > 0x1fffffff) throw new Error('Invalid protobuf field');
+    validateWireType?.(field, wire);
     let value: bigint | Buffer;
     if (wire === 0) value = varint();
     else {
@@ -1930,6 +1959,88 @@ export function normalizeAntigravityTokenUsage(raw: unknown) {
     cacheReadTokens: count(usage?.cache_read_tokens),
     breakdown: { input: inputTokens, output: outputTokens },
   };
+}
+
+// ---------------------------
+//----------------- ANTIGRAVITY MODEL VARIANTS ------------
+/**
+ * Reads the level suffix of an Antigravity model ID. The provider's model
+ * catalog and runtimes use this to identify possible variants. Callers must
+ * still confirm family membership in the applicable catalog or ACP selector.
+ */
+export function parseAntigravityModelVariant(model: string): { family: string; level: string } | null {
+  const match = /^(.+)-(low|medium|high|xhigh|max)$/.exec(model);
+  return match ? { family: match[1], level: match[2] } : null;
+}
+
+// ---------------------------
+//----------------- ANTIGRAVITY TOOL DISPLAY ------------
+const ANTIGRAVITY_TOOL_ROWS = new Map<string, 'Bash' | 'Read' | 'Edit' | 'Write'>([
+  ['run_command', 'Bash'],
+  ['read_file', 'Read'],
+  ['view_file', 'Read'],
+  ['edit_file', 'Edit'],
+  ['replace_file_content', 'Edit'],
+  ['write_file', 'Write'],
+  ['write_to_file', 'Write'],
+]);
+
+/**
+ * Used by the providers module's Antigravity runtime and transcript reader to
+ * supply shared chat tool rows. The transcript serializes string arguments
+ * individually, while the live stream preserves literal string contents.
+ * Keep the native arguments and use the original tool row when the payload
+ * cannot faithfully be represented by a shared renderer.
+ */
+export function normalizeAntigravityToolCall(
+  toolName: string,
+  rawInput: unknown,
+  source: 'live' | 'history',
+): { toolName: string; toolInput: unknown } {
+  const fallback = { toolName, toolInput: rawInput ?? {} };
+  const row = ANTIGRAVITY_TOOL_ROWS.get(toolName);
+  if (!row) return fallback;
+  const input = readJsonRecord(typeof rawInput === 'string' ? unwrapJsonStringLiteral(rawInput) : rawInput);
+  if (!input) return fallback;
+
+  const readString = (...keys: string[]) => {
+    for (const key of keys) {
+      const value: unknown = input[key];
+      if (typeof value === 'string') {
+        if (source === 'live') return value;
+        const decoded = unwrapJsonStringLiteral(value);
+        // A clipped JSON string cannot provide a copyable command or an exact diff.
+        if (decoded === value && value.startsWith('"') && /<truncated \d+ bytes>/.test(value)) return undefined;
+        return decoded;
+      }
+    }
+    return undefined;
+  };
+
+  if (row === 'Bash') {
+    const command = readString('command', 'CommandLine');
+    if (!command) return fallback;
+    const description = readString('description', 'toolSummary');
+    return { toolName: row, toolInput: { ...input, command, ...(description !== undefined && { description }) } };
+  }
+
+  const filePath = readString('file_path', 'Path', 'AbsolutePath', 'TargetFile', 'path');
+  if (!filePath) return fallback;
+  const fileInput = { ...input, file_path: filePath };
+  if (row === 'Read') return { toolName: row, toolInput: fileInput };
+
+  if (row === 'Edit') {
+    const oldText = readString('old_string', 'Target', 'TargetContent');
+    const newText = readString('new_string', 'Replacement', 'ReplacementContent');
+    if (oldText === undefined || newText === undefined) return fallback;
+    return { toolName: row, toolInput: { ...fileInput, old_string: oldText, new_string: newText } };
+  }
+
+  // The full-file preview would show appended text as the whole file.
+  if (input.Append === true || input.Append === 'true') return fallback;
+  const content = readString('content', 'Content', 'CodeContent');
+  if (content === undefined) return fallback;
+  return { toolName: row, toolInput: { ...fileInput, content } };
 }
 
 // ---------------------------
