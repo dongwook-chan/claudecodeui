@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 
 import { createRef } from 'react';
-import { act, render, renderHook } from '@testing-library/react';
+import { act, fireEvent, render, renderHook } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type * as SharedApiModule from '@/shared/api';
@@ -223,6 +223,88 @@ describe('deferred scroll-to-bottom', () => {
     });
 
     expect(container.writes).toContain(container.scrollHeight);
+  });
+});
+
+describe('Scroll to bottom button', () => {
+  it.each([false, true])('keeps the latest message in view as the layout settles (all history: %s)', async (loadAll) => {
+    const contentObservers = new Set<() => void>();
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(private readonly onResize: () => void) {}
+      observe(element: Element) {
+        if (element.hasAttribute('data-transcript-content')) contentObservers.add(this.onResize);
+      }
+      disconnect() { contentObservers.delete(this.onResize); }
+    });
+    const resizeContent = () => act(() => { contentObservers.forEach((onResize) => onResize()); });
+
+    const { useChatSessionState } = await import('@/modules/chat/hooks/useChatSessionState');
+    const messages = Array.from({ length: 110 }, (_, index) =>
+      buildMessage(index, new Date(Date.UTC(2026, 0, 1, 0, 0, index)).toISOString()));
+    const store = createStore(new Map([[SESSION_A, messages]]));
+    const session = { id: SESSION_A };
+    const sendMessage = vi.fn();
+    const statusCheckSentAtRef = { current: new Map<string, number>() };
+    const lastSeqRef = { current: new Map<string, number>() };
+    function Transcript() {
+      const state = useChatSessionState({
+        isActive: true, selectedProject: project, selectedSession: session, ws: null, sendMessage,
+        statusCheckSentAtRef, lastSeqRef, sessionStore: store as never,
+      });
+      return (
+        <>
+          <div ref={state.scrollContainerRef} data-testid="transcript">
+            <div data-transcript-content data-count={state.visibleMessages.length} />
+          </div>
+          <button onClick={state.loadAllMessages}>Load all</button>
+          {state.isUserScrolledUp && <button onClick={state.scrollToBottomAndReset}>Scroll to bottom</button>}
+        </>
+      );
+    }
+    const view = render(<Transcript />);
+    await act(async () => {});
+    if (loadAll) {
+      await act(async () => { fireEvent.click(view.getByText('Load all')); });
+    }
+    const pane = view.getByTestId('transcript');
+    const content = pane.querySelector('[data-transcript-content]')!;
+    let top = 200;
+    let extraHeight = 0;
+    const end = () => Number(content.getAttribute('data-count')) * 100 + extraHeight - 500;
+    Object.defineProperties(pane, {
+      scrollHeight: { get: () => end() + 500 },
+      clientHeight: { get: () => 500 },
+      scrollTop: {
+        get: () => Math.min(top, end()),
+        set: (value: number) => { top = Math.min(value, end()); },
+      },
+    });
+
+    expect(content.getAttribute('data-count')).toBe(loadAll ? '110' : '100');
+    fireEvent.scroll(pane);
+    fireEvent.click(view.getByText('Scroll to bottom'));
+    expect(content.getAttribute('data-count')).toBe('100');
+    expect(pane.scrollTop).toBe(end());
+
+    // Simulate a lazy row or attachment changing size before the jump's
+    // scroll event arrives, then another reflow after the original timers.
+    extraHeight += 650;
+    fireEvent.scroll(pane);
+    resizeContent();
+    expect(pane.scrollTop).toBe(end());
+    expect(view.queryByText('Scroll to bottom')).toBeNull();
+    act(() => vi.advanceTimersByTime(350));
+    extraHeight += 450;
+    resizeContent();
+    expect(pane.scrollTop).toBe(end());
+
+    pane.scrollTop -= 600;
+    fireEvent.scroll(pane);
+    expect(view.getByText('Scroll to bottom')).toBeTruthy();
+    const readingPosition = pane.scrollTop;
+    extraHeight += 350;
+    resizeContent();
+    expect(pane.scrollTop).toBe(readingPosition);
   });
 });
 
@@ -466,6 +548,25 @@ describe('search jump ownership', () => {
     view.rerender({ session: { ...session } });
     await act(async () => {});
     expect(store.fetchFromServer.mock.calls.filter(([,options]) => options?.limit === null)).toHaveLength(1);
+  });
+
+  it('lets a bottom jump cancel a pending sidebar search', async () => {
+    const store = createStore(new Map([[SESSION_A, [buildMessage(0, '2026-01-01T00:00:00.000Z')]]]));
+    const slot = store.getSessionSlot(SESSION_A);
+    let finishSearch!: (history: typeof slot) => void;
+    store.fetchFromServer.mockResolvedValueOnce(slot)
+      .mockImplementationOnce(() => new Promise(resolve => { finishSearch = resolve; }));
+    const session = { id: SESSION_A, __searchTargetSnippet: 'Deleted match', __searchTargetId: 4 };
+    vi.stubGlobal('requestAnimationFrame', (run: FrameRequestCallback) => setTimeout(() => run(0), 16));
+    const { result } = await renderChatSessionState({ session, store });
+    const container = createContainer(5000, 500);
+    (result.current.scrollContainerRef as { current: HTMLDivElement | null }).current = container.element;
+    await act(async () => {});
+    expect(store.fetchFromServer).toHaveBeenCalledWith(SESSION_A, expect.objectContaining({ limit: null }));
+    act(() => result.current.scrollToBottomAndReset());
+    expect(container.writes).toContain(5000);
+    await act(async () => { finishSearch(slot); });
+    expect(store.fetchFromServer.mock.calls.filter(([, options]) => options?.limit === null)).toHaveLength(1);
   });
 
   it('returns to normal entry scrolling when the matched search row is gone', async () => {
