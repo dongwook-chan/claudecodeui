@@ -8,6 +8,7 @@ import {
   ANTIGRAVITY_FALLBACK_MODELS,
   AntigravityProviderModels,
   parseAntigravityModelsStdout,
+  resolveAntigravityModelArgs,
 } from '@/modules/providers/list/antigravity/antigravity-models.provider.js';
 
 test('parseAntigravityModelsStdout converts agy model lines to model options', () => {
@@ -42,25 +43,62 @@ test('parseAntigravityModelsStdout falls back when agy returns no models', () =>
   assert.deepEqual(parseAntigravityModelsStdout(''), ANTIGRAVITY_FALLBACK_MODELS);
 });
 
-test('effort menus expose only sibling variants available to the current account', () => {
-  const models = parseAntigravityModelsStdout('gemini-pro-low\tPro Low\ngemini-pro-high\tPro High\nfixed-thinking\tFixed\n');
-  assert.deepEqual(models.OPTIONS[0].effort, { default: 'low', values: [{ value: 'low' }, { value: 'high' }] });
-  assert.equal(models.OPTIONS[1].effort?.default, 'high');
+test('level variants collapse into one model whose effort menu lists only the levels present', () => {
+  const models = parseAntigravityModelsStdout(
+    'gemini-pro-high\tPro (High)\ngemini-pro-low\tPro (Low)\nfixed-thinking\tFixed\nsingle-high\tSingle (High)\n',
+  );
+  assert.deepEqual(models.OPTIONS.map((option) => option.value), ['gemini-pro', 'fixed-thinking', 'single-high']);
+  assert.equal(models.OPTIONS[0].label, 'Pro');
+  assert.deepEqual(models.OPTIONS[0].effort, {
+    default: 'high',
+    values: [{ value: 'low', modelId: 'gemini-pro-low' }, { value: 'high', modelId: 'gemini-pro-high' }],
+  });
+  assert.equal(models.OPTIONS[1].effort, undefined);
   assert.equal(models.OPTIONS[2].effort, undefined);
-  assert.equal(parseAntigravityModelsStdout('single-high\tSingle').OPTIONS[0].effort, undefined);
+  assert.equal(models.DEFAULT, 'gemini-pro');
+});
+
+test('a family present as both a bare ID and level variants appears once with its native label', () => {
+  const models = parseAntigravityModelsStdout('gemini-pro-low\nfixed\tFixed\ngemini-pro\tPro\ngemini-pro-low\n');
+  assert.deepEqual(models.OPTIONS.map((model) => model.value), ['gemini-pro', 'fixed']);
+  assert.equal(models.OPTIONS[0].label, 'Pro');
+  assert.deepEqual(models.OPTIONS[0].effort?.values, [{ value: 'low', modelId: 'gemini-pro-low' }]);
+});
+
+test('a grouped model selects a native level and a custom model still uses the separate effort flag', () => {
+  const catalog = parseAntigravityModelsStdout('gemini-pro-high\tPro (High)\ngemini-pro-low\tPro (Low)\nfixed\tFixed\n');
+  catalog.OPTIONS.push({ value: 'custom', label: 'Custom', isCustom: true, effort: { values: [{ value: 'low' }] } });
+  assert.deepEqual(resolveAntigravityModelArgs(catalog, 'gemini-pro', 'low'), ['--model', 'gemini-pro-low']);
+  assert.deepEqual(resolveAntigravityModelArgs(catalog, 'gemini-pro-high', 'low'), ['--model', 'gemini-pro-low']);
+  assert.deepEqual(resolveAntigravityModelArgs(catalog, 'fixed', 'high'), ['--model', 'fixed']);
+  assert.deepEqual(resolveAntigravityModelArgs(catalog, 'custom', 'low'), ['--model', 'custom', '--effort', 'low']);
+  assert.throws(() => resolveAntigravityModelArgs(catalog, 'unknown', 'high'), /Unsupported Antigravity effort/);
+  assert.throws(() => resolveAntigravityModelArgs(catalog, 'gemini-pro', 'xhigh'), /Unsupported Antigravity effort/);
+  assert.deepEqual(resolveAntigravityModelArgs(catalog, 'gemini-pro', 'xhigh', true), ['--model', 'gemini-pro']);
+});
+
+test('all supported effort levels use the corresponding published CLI ID', () => {
+  const levels = ['low', 'medium', 'high', 'xhigh', 'max'];
+  const catalog = parseAntigravityModelsStdout(
+    levels.map((level) => `test-model-${level}\tTest (${level})`).join('\n'),
+  );
+  assert.deepEqual(catalog.OPTIONS[0].effort?.values.map(({ value }) => value), levels);
+  for (const level of levels) {
+    assert.deepEqual(resolveAntigravityModelArgs(catalog, 'test-model', level), ['--model', `test-model-${level}`]);
+  }
 });
 
 test('fallback catalog includes every model family reported for Free and Plus accounts', () => {
-  const ids = new Set(ANTIGRAVITY_FALLBACK_MODELS.OPTIONS.map((model) => model.value));
+  const byId = new Map(ANTIGRAVITY_FALLBACK_MODELS.OPTIONS.map((model) => [model.value, model]));
   for (const version of ['3.8', '3.7', '3.6']) {
-    for (const effort of ['high', 'medium', 'low']) {
-      assert.ok(ids.has(`gemini-${version}-flash-${effort}`));
-    }
+    const levels = byId.get(`gemini-${version}-flash`)?.effort?.values.map((value) => value.value);
+    assert.deepEqual(levels, ['low', 'medium', 'high']);
   }
-  for (const id of ['gemini-3.1-pro-high', 'gemini-3.1-pro-low',
-    'claude-sonnet-4-6', 'claude-opus-4-6-thinking', 'gpt-oss-120b-medium']) {
-    assert.ok(ids.has(id));
+  assert.deepEqual(byId.get('gemini-3.1-pro')?.effort?.values.map((value) => value.value), ['low', 'high']);
+  for (const id of ['claude-sonnet-4-6', 'claude-opus-4-6-thinking', 'gpt-oss-120b-medium']) {
+    assert.ok(byId.has(id));
   }
+  assert.ok(byId.has(ANTIGRAVITY_FALLBACK_MODELS.DEFAULT));
 });
 
 test('live subscription catalogs are queried again after an account change', { concurrency: false }, async () => {
@@ -128,4 +166,29 @@ test('Antigravity model discovery uses AGY_CLI_PATH', { concurrency: false }, as
     }
     await rm(tempRoot, { recursive: true, force: true });
   }
+});
+
+test('space-aligned and tab-delimited native model rows preserve slug values', () => {
+  const result = parseAntigravityModelsStdout('native-model    Native Model Label\nother-model\tOther Model');
+  assert.equal(result.DEFAULT, 'native-model');
+  assert.deepEqual(result.OPTIONS.map(({ value, label }) => ({ value, label })), [
+    { value: 'native-model', label: 'Native Model Label' },
+    { value: 'other-model', label: 'Other Model' },
+  ]);
+});
+
+
+test('review-5 regression: stdout notices cannot become catalog defaults', () => {
+  const catalog = parseAntigravityModelsStdout('Account ineligible: Verify your account.\nWARNING: login notice\n[notice] probe completed\nnative-model\tNative model\n');
+  assert.equal(catalog.DEFAULT, 'native-model');
+  assert.deepEqual(catalog.OPTIONS.map((model) => model.value), ['native-model']);
+  assert.deepEqual(parseAntigravityModelsStdout('Account ineligible: Verify your account.'), ANTIGRAVITY_FALLBACK_MODELS);
+});
+
+
+test('review-6 regression: lowercase warning-only stdout falls back and cannot precede a valid default', () => {
+  const warning = 'warning: account verification required';
+  assert.deepEqual(parseAntigravityModelsStdout(warning), ANTIGRAVITY_FALLBACK_MODELS);
+  assert.equal(parseAntigravityModelsStdout(`${warning}\nnative-model\tNative Model`).DEFAULT, 'native-model');
+  assert.deepEqual(parseAntigravityModelsStdout('vendor:model\tVendor Model\nwarning-model\tWarning Model').OPTIONS.map((row) => row.value), ['vendor:model', 'warning-model']);
 });

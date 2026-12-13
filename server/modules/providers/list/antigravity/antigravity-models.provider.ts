@@ -7,23 +7,81 @@ import type {
 import {
   buildDefaultProviderCurrentActiveModel,
   resolveConfiguredCliExecutable,
+  parseAntigravityModelVariant,
   runProviderCliCommand,
 } from '@/shared/index.js';
 
-/** Only sibling variants actually present in the catalog are selectable. */
+const EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max'];
+
+/** Lists a reasoning family once and retains the exact ID for each available level. */
 function withReasoningEffort(options: ProviderModelOption[]): ProviderModelOption[] {
-  const levels = ['low', 'medium', 'high', 'xhigh', 'max'];
-  return options.map((option) => {
-    const match = /^(.*)-(low|medium|high|xhigh|max)$/.exec(option.value);
-    if (!match) return option;
-    const values = levels.filter((level) => options.some((sibling) => sibling.value === `${match[1]}-${level}`));
-    return values.length < 2 ? option : {
-      ...option,
-      effort: { default: match[2], values: values.map((value) => ({ value })) },
-    };
-  });
+  const byId = new Map(options.map((option) => [option.value, option]));
+  const families = new Map<string, Map<string, ProviderModelOption>>();
+  for (const option of byId.values()) {
+    const variant = parseAntigravityModelVariant(option.value);
+    if (!variant) continue;
+    const { family, level } = variant;
+    const members = families.get(family) ?? new Map<string, ProviderModelOption>();
+    members.set(level, option);
+    families.set(family, members);
+  }
+
+  const visible = new Map<string, ProviderModelOption>();
+  for (const option of byId.values()) {
+    const variant = parseAntigravityModelVariant(option.value);
+    const family = variant?.family ?? option.value;
+    const members = families.get(family);
+    const baseOption = byId.get(family);
+    if (!members || (members.size < 2 && !baseOption)) {
+      visible.set(option.value, option);
+      continue;
+    }
+    if (visible.has(family)) continue;
+
+    const [defaultLevel, defaultOption] = members.entries().next().value!;
+    const label = defaultOption.label === defaultOption.value
+      ? family
+      : defaultOption.label.replace(/\s*\((low|medium|high|xhigh|max)\)\s*$/i, '');
+    visible.set(family, {
+      ...defaultOption,
+      ...baseOption,
+      value: family,
+      label: baseOption?.label || label || family,
+      effort: {
+        default: defaultLevel,
+        values: EFFORT_LEVELS.flatMap((value) => {
+          const member = members.get(value);
+          return member ? [{ value, modelId: member.value }] : [];
+        }),
+      },
+    });
+  }
+  return [...visible.values()];
 }
 
+/** Used by the Antigravity runtime and its tests to translate a selection to CLI flags. */
+export function resolveAntigravityModelArgs(
+  catalog: ProviderModelsDefinition,
+  model: string | undefined,
+  effort: string,
+  allowUnavailableEffort = false,
+): string[] {
+  const option = catalog.OPTIONS.find((candidate) => candidate.value === model)
+    ?? catalog.OPTIONS.find((candidate) => model && candidate.effort?.values.some((level) => level.modelId === model));
+  if (effort === 'default') {
+    const family = option?.value ?? model;
+    return family ? ['--model', family] : [];
+  }
+
+  const selectedLevel = option?.effort?.values.find((level) => level.value === effort);
+  if (selectedLevel?.modelId) return ['--model', selectedLevel.modelId];
+  if (selectedLevel && model) return ['--model', model, '--effort', effort];
+
+  if ((!option || option.effort) && !allowUnavailableEffort) {
+    throw new Error(`Unsupported Antigravity effort: ${effort}`);
+  }
+  return model ? ['--model', model] : [];
+}
 
 /** Used by AntigravityProviderModels and its tests when live discovery is unavailable; not an entitlement check. */
 export const ANTIGRAVITY_FALLBACK_MODELS: ProviderModelsDefinition = {
@@ -99,19 +157,21 @@ export const ANTIGRAVITY_FALLBACK_MODELS: ProviderModelsDefinition = {
       description: 'Antigravity CLI model',
     },
   ]),
-  DEFAULT: 'gemini-3.8-flash-medium',
+  DEFAULT: 'gemini-3.8-flash',
 };
 
 const MODELS_TIMEOUT_MS = 20_000;
 
-/** Used by AntigravityProviderModels and its tests to preserve the native account-specific model list. */
-export const parseAntigravityModelsStdout = (stdout: string): ProviderModelsDefinition => {
-  const models = stdout
+/** Auth and model adapters share discovered rows without applying a fallback. */
+export const parseAntigravityModelRows = (stdout: string): ProviderModelOption[] => stdout
     .split(/\r?\n/)
     .map((line) => line.trim())
-    .filter((line) => line.length > 0)
+    // Native IDs are lowercase tokens; diagnostics/headings are not models.
+    .filter((line) => /^[a-z0-9][a-z0-9._:/-]*(?:\s|$)/.test(line)
+      && !/^(?:(?:warning|notice|error|info|account)(?::|\s)|available models(?:\s|:))/i.test(line))
     .map((line) => {
-      const [modelId, displayName] = line.split('\t', 2);
+      const [modelId, ...displayWords] = line.split(/\s+/);
+      const displayName = displayWords.join(' ');
       return {
         value: modelId,
         label: displayName?.trim() || modelId,
@@ -119,13 +179,17 @@ export const parseAntigravityModelsStdout = (stdout: string): ProviderModelsDefi
       };
     });
 
+/** Providers model catalog retains account rows, applying fallback only when discovery is empty. */
+export const parseAntigravityModelsStdout = (stdout: string): ProviderModelsDefinition => {
+  const models = parseAntigravityModelRows(stdout);
   if (models.length === 0) {
     return ANTIGRAVITY_FALLBACK_MODELS;
   }
 
+  const options = withReasoningEffort(models);
   return {
-    OPTIONS: withReasoningEffort(models),
-    DEFAULT: models[0].value,
+    OPTIONS: options,
+    DEFAULT: options[0].value,
   };
 };
 

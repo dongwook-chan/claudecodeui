@@ -9,6 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 import spawn from 'cross-spawn';
 
+import { AntigravityProviderAuth } from '@/modules/providers/list/antigravity/antigravity-auth.provider.js';
 import { ClaudeProviderAuth } from '@/modules/providers/list/claude/claude-auth.provider.js';
 import { CodexProviderAuth } from '@/modules/providers/list/codex/codex-auth.provider.js';
 import { CursorProviderAuth } from '@/modules/providers/list/cursor/cursor-auth.provider.js';
@@ -207,6 +208,31 @@ const rejectsWithAppError = async (promise: Promise<unknown>, code: string, stat
 };
 
 // ----------------- installed version in the auth status ------------
+
+test('Antigravity reports its configured CLI version without claiming it is bundled or running an updater', async (context) => {
+  context.mock.method(spawn, 'sync', () => { throw new Error('status must not block the server event loop'); });
+  await withIsolatedCliEnv(async (binDir) => {
+    const agy = await createFakeCli(binDir, 'agy');
+    await agy.set('version', '1.2.3\n');
+    const before = process.env.AGY_CLI_PATH;
+    try {
+      process.env.AGY_CLI_PATH = path.join(binDir, process.platform === 'win32' ? 'agy.cmd' : 'agy');
+      const service = createService({
+        resolveProvider: () => ({ id: 'antigravity', auth: new AntigravityProviderAuth() }) as never,
+      });
+      const status = await service.getCliStatus('antigravity');
+      assert.equal(status.installedVersion, '1.2.3');
+      assert.equal(status.updateUnavailableReason, 'manual');
+      assert.equal(status.updateCommand, null);
+      await rejectsWithAppError(service.updateCli('antigravity'), 'PROVIDER_CLI_UPDATE_UNAVAILABLE', 400);
+      assert.equal(await agy.read('update-count'), null);
+    } finally {
+      if (before === undefined) delete process.env.AGY_CLI_PATH;
+      else process.env.AGY_CLI_PATH = before;
+    }
+  });
+});
+
 
 test('each provider reports the version its CLI prints for --version', async () => {
   await withIsolatedCliEnv(async (binDir) => {
@@ -934,32 +960,5 @@ test('updateCli flags a failure that the updater only prints, as `opencode upgra
     // The same words after a version change are not a failure of this run.
     await opencode.set('update-new-version', '1.19.1\n');
     assert.equal((await createService().updateCli('opencode')).failure, null);
-  });
-});
-
-
-test('Antigravity CLI settings probe and update the configured executable', async () => {
-  await withIsolatedCliEnv(async (binDir) => {
-    const previous = process.env.AGY_CLI_PATH;
-    try {
-      const cli = await createFakeCli(binDir, 'agy');
-      process.env.AGY_CLI_PATH = path.join(binDir, process.platform === 'win32' ? 'agy.cmd' : 'agy');
-      await cli.set('version', '1.2.3');
-      await cli.set('update-new-version', '1.2.4');
-      const service = createService();
-      const status = await service.getCliStatus('antigravity');
-      assert.equal(status.installedVersion, '1.2.3');
-      assert.equal(status.latestVersion, null);
-      assert.equal(status.updateUnavailableReason, null);
-      assert.ok(status.updateCommand?.endsWith(' update'));
-      const updated = await service.updateCli('antigravity');
-      assert.equal(updated.previousVersion, '1.2.3');
-      assert.equal(updated.installedVersion, '1.2.4');
-      assert.equal(updated.failure, null);
-      assert.equal(await cli.read('update-count'), '1');
-    } finally {
-      if (previous === undefined) delete process.env.AGY_CLI_PATH;
-      else process.env.AGY_CLI_PATH = previous;
-    }
   });
 });

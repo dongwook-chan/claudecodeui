@@ -11,8 +11,8 @@ import { antigravityCliLivenessService } from '@/modules/providers/services/anti
 import { codexCliLivenessService } from '@/modules/providers/services/codex-cli-liveness.service.js';
 import { agentxQueueService } from '@/modules/providers/services/agentx-queue.service.js';
 import { chatRunRegistry } from '@/modules/websocket/index.js';
-import type { IProvider } from '@/shared/interfaces.js';
-import type { BackgroundTaskSummary } from '@/shared/types.js';
+import type { IProvider } from '@/shared/index.js';
+import type { BackgroundTaskSummary } from '@/shared/index.js';
 
 async function withIsolatedDatabase(runTest: () => void | Promise<void>): Promise<void> {
   const previousDatabasePath = process.env.DATABASE_PATH;
@@ -534,4 +534,15 @@ test('external Antigravity turns map to app ids, block forks and clear when idle
     antigravityCliLivenessService.getSession = originalGet;
     chatRunRegistry.clearAll();
   }
+});
+
+
+test('review-5 regression: optional native inspection failure preserves managed running sessions', async (context) => {
+  context.mock.method(antigravityCliLivenessService, 'listSessions', async () => { throw new Error('cannot read proc locks'); });
+  await withIsolatedDatabase(async () => {
+    sessionsDb.createAppSession('managed-safe', 'claude', '/workspace');
+    chatRunRegistry.startRun({ appSessionId: 'managed-safe', provider: 'claude', providerSessionId: 'native-safe', connection: null, userId: null });
+    try { assert.ok((await sessionsService.listRunningSessions()).some((entry) => entry.sessionId === 'managed-safe')); }
+    finally { chatRunRegistry.clearAll(); }
+  });
 });

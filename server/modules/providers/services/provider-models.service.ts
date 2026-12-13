@@ -152,6 +152,18 @@ const findNewerModel = (model: string, options: ProviderModelOption[]): Provider
   return replacement;
 };
 
+/** Native effort variants own their IDs even when the picker shows their family. */
+const predefinedModelIds = (catalog: ProviderModelsDefinition): Set<string> => {
+  const ids = new Set<string>();
+  for (const option of catalog.OPTIONS) {
+    ids.add(option.value);
+    for (const level of option.effort?.values ?? []) {
+      if (level.modelId) ids.add(level.modelId);
+    }
+  }
+  return ids;
+};
+
 /**
  * Builds the catalog every picker, command, and runtime reads.
  *
@@ -177,7 +189,7 @@ const mergeProviderModels = (
 ): ProviderModelsDefinition => {
   // Hide promoted duplicates only when curated options are listed; an explicit
   // custom-only catalog must still retain the user's stored models.
-  const builtInIds = new Set(predefined.OPTIONS.map((option) => option.value));
+  const builtInIds = predefinedModelIds(predefined);
   const customOptions = custom
     .filter((record) => customModelsOnly || !builtInIds.has(record.modelId))
     .map(toCustomProviderModelOption);
@@ -341,7 +353,7 @@ export const createProviderModelsService = (dependencies: ProviderModelsServiceD
       return;
     }
 
-    if (customOwner || predefined.OPTIONS.some((option) => option.value === modelId)) {
+    if (customOwner || predefinedModelIds(predefined).has(modelId)) {
       throw new AppError(`A ${provider} model with this ID already exists.`, {
         code: 'MODEL_ID_ALREADY_EXISTS',
         statusCode: 409,
@@ -705,6 +717,9 @@ export const createProviderModelsService = (dependencies: ProviderModelsServiceD
     resolveProjectSelection,
     resolveSessionModel,
     resolveResumeModel,
+    // The runtime dispatcher uses this without probing a provider catalog.
+    readRecordedEffort: (sessionId: string | undefined) =>
+      sessionId ? readRecordedSessionSelection(sessionId)?.effort ?? undefined : undefined,
   };
 };
 

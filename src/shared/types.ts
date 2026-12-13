@@ -19,6 +19,8 @@ export type ProviderModelOption = {
     values: {
       value: string;
       description?: string;
+      /** Native model ID used to select this level when the CLI lists separate variants. */
+      modelId?: string;
     }[];
   };
 };
@@ -733,6 +735,11 @@ export type NormalizedMessage = {
   summary?: string;
   exitCode?: number;
   actualSessionId?: string;
+  /** Native reply and block ownership keep delayed finals from erasing another stream. */
+  assistantReplyId?: string;
+  assistantBlockIndex?: number;
+  /** Client stream rows retain this until their matching canonical final replaces them. */
+  isStreamPlaceholder?: boolean;
   parentToolUseId?: string;
   /** Timeline of a spawned subagent's work, attached by the backend to the tool call that spawned it. */
   subagentTools?: SubagentActivity[];
@@ -1558,7 +1565,7 @@ export type ProviderCliStatus = {
   latestVersion: string | null;
   updateAvailable: boolean;
   updateCommand: string | null;
-  updateUnavailableReason: 'bundled' | 'platform' | null;
+  updateUnavailableReason: 'bundled' | 'platform' | 'manual' | null;
   updateInProgress: boolean;
   lastUpdate: ProviderCliUpdateResult | null;
 };

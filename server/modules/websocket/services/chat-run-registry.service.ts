@@ -46,6 +46,8 @@ type ChatRun = {
   startedAt: number;
   completedAt: number | null;
   resumeOptions?: SessionResumeOptions;
+  /** Dispatch preserves unsent claims only when a scheduled turn preempts startup. */
+  startupCancellation?: 'explicit' | 'preempted';
 };
 
 function captureResumeOptions(options: AnyRecord): SessionResumeOptions {

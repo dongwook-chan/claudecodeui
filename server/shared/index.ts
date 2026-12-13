@@ -1,7 +1,7 @@
 // Providers shares auth/version contracts and configured CLI probes through this barrel.
 export type { CliVersionProbe, ProviderAuthStatus } from './types.js';
 export type { IProvider, IProviderAuth } from './interfaces.js';
-export { probeCliVersion, resolveConfiguredCliExecutable, runProviderCliCommand, IS_PLATFORM, isNewerVersion, isReleaseVersion, stripAnsiSequences } from './utils.js';
+export { parseCliVersion, probeCliVersion, resolveConfiguredCliExecutable, runProviderCliCommand, IS_PLATFORM, isNewerVersion, isReleaseVersion, stripAnsiSequences } from './utils.js';
 
 export { appendFilesInputTag, buildCodexInputItems, normalizeImageDescriptors } from './image-attachments.js';
 export { createCompleteMessage, createNormalizedMessage } from './utils.js';
@@ -53,9 +53,9 @@ export type { MemoryCitation, SubagentActivity, SubagentInfo } from './types.js'
 export type { SideQuestion, SideQuestionEvent, SideQuestionRuntime, SideQuestionOutcome, SideQuestionRequest, SideQuestionSink } from './types.js';
 
 // Antigravity adapters share the provider composition and native transcript contracts.
-export type { IProviderFork, IProviderModels, IProviderRuntime, IProviderSkills } from './interfaces.js';
+export type { IProviderFork, IProviderMcp, IProviderModels, IProviderRuntime, IProviderSkills } from './interfaces.js';
 export type { ProviderModelsDefinition, ProviderModelOption, ProviderCurrentActiveModel, ProviderMcpServer, ProviderSkillSource } from './types.js';
-export { buildProviderCliEnv, buildDefaultProviderCurrentActiveModel, normalizeAntigravityTokenUsage, readProtobufFields, readJsonConfig, readStringArray, readStringRecord, sanitizeLeafDirectoryName, stripAntigravityTags, writeJsonConfig } from './utils.js';
+export { buildProviderCliEnv, buildDefaultProviderCurrentActiveModel, normalizeAntigravityTokenUsage, normalizeAntigravityToolCall, parseAntigravityModelVariant, readProtobufFields, readJsonConfig, readStringArray, readStringRecord, sanitizeLeafDirectoryName, stripAntigravityTags, writeJsonConfig } from './utils.js';
 export { appendImagesInputTag, parseImagesInputTag } from './image-attachments.js';
 export { SIDE_CONVERSATION_DEVELOPER_INSTRUCTIONS, SIDE_CONVERSATION_BOUNDARY_PROMPT } from './utils.js';
 export type { ChatTurnDispatchResult } from './types.js';

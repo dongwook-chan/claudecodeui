@@ -4,8 +4,11 @@ import path from 'path';
 import express from 'express';
 
 import type { ProviderRunFunction } from '@/shared/types.js';
+import { collectAgentAssistantMessages } from '@/modules/agent/services/agent-response-collector.service.js';
 
 import { normalizeProjectPath } from '../../shared/utils.js';
+
+export { collectAgentAssistantMessages };
 
 /** The providers an Agent API run can start: the ones with a runtime and a model catalog. */
 const AGENT_RUN_PROVIDERS = ['claude', 'cursor', 'codex', 'opencode', 'antigravity'];
@@ -64,46 +67,6 @@ type AgentRouterDependencies = {
   queryAntigravity: ProviderRunFunction;
   GithubClient: typeof import('@octokit/rest').Octokit;
 };
-
-/**
- * Filters provider output down to assistant messages for non-streaming Agent
- * responses. It preserves the legacy Claude envelope while accepting the
- * normalized live-message contract used by CLI-backed providers such as AGY.
- */
-export function collectAgentAssistantMessages(messages: unknown[]): unknown[] {
-  const assistantMessages = [];
-
-  for (const msg of messages) {
-    if (msg && msg.type === 'status') {
-      continue;
-    }
-
-    let parsed = msg;
-    if (typeof msg === 'string') {
-      try {
-        parsed = JSON.parse(msg);
-      } catch {
-        continue;
-      }
-    }
-
-    if (parsed?.type === 'claude-response' && parsed.data?.type === 'assistant') {
-      assistantMessages.push(parsed.data);
-      continue;
-    }
-
-    if (
-      parsed
-      && ['stream_delta', 'text'].includes(parsed.kind)
-      && parsed.role !== 'user'
-      && typeof parsed.content === 'string'
-    ) {
-      assistantMessages.push(parsed);
-    }
-  }
-
-  return assistantMessages;
-}
 
 /**
  * Creates Agent routes around explicit authentication, repository, provider,
@@ -627,7 +590,7 @@ export function createAgentRouter(dependencies: AgentRouterDependencies): expres
     }
 
     /**
-     * The assistant's replies, as the normalized `text` events the run
+     * The assistant's replies, as the normalized `text` events (or deltas when no final text exists) the run
      * produced. (Earlier versions filtered a `claude-response` shape no
      * runtime has emitted since the providers were unified, so this was
      * always empty.)
@@ -891,7 +854,7 @@ export function createAgentRouter(dependencies: AgentRouterDependencies): expres
    *     success: true,          // false, with aborted: true, when a tab aborted the run
    *     sessionId: "session-123",          // the app session id; pass it back as `sessionId` to continue
    *     providerSessionId: "native-id",    // the provider's own id, for tooling that drives the CLI directly
-   *     messages: [...],        // The assistant's replies: the run's normalized `text` events
+   *     messages: [...],        // The assistant's replies: the run's normalized `text` events, with delta-only fallback
    *     tokens: {
    *       inputTokens: 150,
    *       outputTokens: 50,

@@ -11,7 +11,7 @@ import { useCallback, useMemo, useRef, useState } from 'react';
 
 import { api } from '@/shared/api';
 import type { LLMProvider, LocalEditReadPosition, NormalizedMessage, SessionReadPosition, SideQuestion } from '@/shared/types';
-import { classifyResponse, createCachedEditReadBoundary, getRetainedEditReadBoundary, getSessionReadSnapshot, reconcileSessionReadPositionAfterEdit } from '@/shared/utils';
+import { classifyResponse, createCachedEditReadBoundary, getRetainedEditReadBoundary, getSessionReadSnapshot, matchesAssistantStreamOwner, reconcileSessionReadPositionAfterEdit } from '@/shared/utils';
 import { normalizedToChatMessages } from '@/modules/chat/hooks/useChatMessages';
 import { sideQuestionStore } from '@/modules/chat/hooks/useSideQuestions';
 import {
@@ -311,7 +311,7 @@ function dedupeAdjacentAssistantEchoes(merged: NormalizedMessage[]): NormalizedM
       codexResponseIds.add(responseId);
     }
     const prev = out[out.length - 1];
-    if (prev) {
+    if (prev && matchesAssistantStreamOwner(prev, m)) {
       if (prev.kind === 'stream_delta' && m.kind === 'text' && m.role === 'assistant') {
         const ps = (prev.content || '').trim();
         const ms = (m.content || '').trim();
@@ -1005,12 +1005,20 @@ export function useSessionStore() {
       msg.sessionId === sessionId
         ? msg
         : { ...msg, sessionId };
+    // The canonical final supersedes the transient row, including partial text.
+    const previousRows = msg.kind === 'text' && msg.role !== 'user'
+      ? slot.realtimeMessages.filter((row) => {
+        const transient = row.id === `__streaming_${sessionId}`
+          || (row.isStreamPlaceholder && row.assistantReplyId && msg.assistantReplyId);
+        return !transient || !matchesAssistantStreamOwner(row, normalizedMessage);
+      })
+      : slot.realtimeMessages;
     // Codex SDK progress frames and their terminal frame share a namespaced
     // live row ID. The server assigns a new namespace for every execution.
     const existingIndex = isCodexLiveRow(normalizedMessage)
-      ? slot.realtimeMessages.findIndex((row) => row.id === msg.id && row.kind === msg.kind)
+      ? previousRows.findIndex((row) => row.id === msg.id && row.kind === msg.kind)
       : -1;
-    let updated = [...slot.realtimeMessages];
+    let updated = [...previousRows];
     if (existingIndex >= 0) {
       const previous = updated[existingIndex];
       // A row that just became an answer is unread from that frame's time.
@@ -1093,10 +1101,12 @@ export function useSessionStore() {
    * Update or create a streaming message (accumulated text so far).
    * Uses a well-known ID so subsequent calls replace the same message.
    */
-  const updateStreaming = useCallback((sessionId: string, accumulatedText: string, msgProvider: LLMProvider) => {
+  const updateStreaming = useCallback((sessionId: string, accumulatedText: string, msgProvider: LLMProvider, owner?: Pick<NormalizedMessage, 'assistantReplyId' | 'assistantBlockIndex' | 'parentToolUseId'>) => {
     const slot = getSlot(sessionId);
     const streamId = `__streaming_${sessionId}`;
     const msg: NormalizedMessage = {
+      ...owner,
+      isStreamPlaceholder: true,
       id: streamId,
       sessionId,
       timestamp: new Date().toISOString(),
