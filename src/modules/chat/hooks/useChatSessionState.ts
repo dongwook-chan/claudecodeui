@@ -221,6 +221,7 @@ export function useChatSessionState({
   const [allMessagesLoaded, setAllMessagesLoaded] = useState(false);
 
   const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const bottomJumpEndRef = useRef<number | null>(null);
   const wasNearTopRef = useRef(false);
   const searchSnippet = selectedSession?.__searchTargetSnippet;
   const searchTimestamp = selectedSession?.__searchTargetTimestamp;
@@ -303,6 +304,7 @@ export function useChatSessionState({
   const bottomFollowOwnerRef = useRef(bottomFollowOwner);
   useLayoutEffect(() => {
     bottomFollowOwnerRef.current = bottomFollowOwner;
+    bottomJumpEndRef.current = null;
     scrollRestoreRevisionRef.current++;
     pendingScrollRestoreRef.current = null;
   }, [bottomFollowOwner]);
@@ -379,6 +381,7 @@ export function useChatSessionState({
     topLoadLockRef.current = false;
     pendingScrollRestoreRef.current = null;
     pendingInitialScrollRef.current = true;
+    bottomJumpEndRef.current = null;
     lastLoadedSessionKeyRef.current = null;
 
     if (loadAllOverlayTimerRef.current) {
@@ -547,14 +550,23 @@ export function useChatSessionState({
     container.scrollTop = container.scrollHeight;
   }, []);
 
-  const scrollToBottomAndReset = useCallback(() => {
-    scrollToBottom();
-    if (allMessagesLoaded) {
-      setVisibleMessageCount(INITIAL_VISIBLE_MESSAGES);
-      setAllMessagesLoaded(false);
-      allMessagesLoadedRef.current = false;
+  const pinBottomJump = useCallback((container: HTMLDivElement) => {
+    container.scrollTop = container.scrollHeight;
+    bottomJumpEndRef.current = Math.max(0, container.scrollHeight - container.clientHeight);
+  }, []);
+
+  const isBottomJumpActive = useCallback((container: HTMLDivElement) => {
+    const previousEnd = bottomJumpEndRef.current;
+    if (previousEnd === null) return false;
+    const end = Math.max(0, container.scrollHeight - container.clientHeight);
+    // Lazy rows and attachments can move the end after the jump. A scroll
+    // upward with the same geometry means the reader has taken over.
+    if (end === previousEnd && container.scrollTop < end - 1) {
+      bottomJumpEndRef.current = null;
+      return false;
     }
-  }, [allMessagesLoaded, scrollToBottom]);
+    return true;
+  }, []);
 
   const isNearBottom = useCallback(() => {
     const container = scrollContainerRef.current;
@@ -637,7 +649,8 @@ export function useChatSessionState({
     const container = scrollContainerRef.current;
     if (!container) return;
 
-    const nearBottom = isNearBottom();
+    const nearBottom = isBottomJumpActive(container) || isNearBottom();
+    isUserScrolledUpRef.current = !nearBottom;
     setIsUserScrolledUp(!nearBottom);
     scrollPositionRef.current = {
       height: container.scrollHeight,
@@ -672,7 +685,7 @@ export function useChatSessionState({
       const didLoad = await loadOlderMessages(container);
       if (didLoad) topLoadLockRef.current = true;
     }
-  }, [hasMoreMessages, historyVisit, isActive, isLoadingAllMessages, isNearBottom, loadAllPhase, loadOlderMessages]);
+  }, [hasMoreMessages, historyVisit, isActive, isBottomJumpActive, isLoadingAllMessages, isNearBottom, loadAllPhase, loadOlderMessages]);
 
   const unreadSlot = activeSessionId ? sessionStore.getSessionSlot(activeSessionId) : null;
   const unreadEdit = unreadSlot?._pendingHistoryEdit;
@@ -699,12 +712,38 @@ export function useChatSessionState({
     visibleMessageCount,
     widenWindow: (count) => setVisibleMessageCount((current) => Math.max(current, count)),
     onLanding: () => {
+      bottomJumpEndRef.current = null;
       pendingScrollRestoreRef.current = null;
       pendingInitialScrollRef.current = false;
       isUserScrolledUpRef.current = !isNearBottom();
       setIsUserScrolledUp(isUserScrolledUpRef.current);
     },
   });
+
+  const scrollToBottomAndReset = useCallback(() => {
+    const container = scrollContainerRef.current;
+    if (!container) return;
+    if (activeSearchRef.current) {
+      setSettledSearchSelection(activeSearchRef.current);
+      activeSearchRef.current = null;
+    }
+    if (revealRequestRef.current) {
+      revealRequestRef.current = null;
+      setPendingReveal(null);
+    }
+    cancelUnreadLanding();
+    scrollRestoreRevisionRef.current++;
+    pendingScrollRestoreRef.current = null;
+    pendingInitialScrollRef.current = false;
+    isUserScrolledUpRef.current = false;
+    setIsUserScrolledUp(false);
+    pinBottomJump(container);
+    if (allMessagesLoaded) {
+      setVisibleMessageCount(INITIAL_VISIBLE_MESSAGES);
+      setAllMessagesLoaded(false);
+      allMessagesLoadedRef.current = false;
+    }
+  }, [allMessagesLoaded, cancelUnreadLanding, pinBottomJump]);
 
   const retryUnreadPage = isActive && activeSessionId && unreadSlot?._pendingHistoryEdit?.ready && unreadSlot.status === 'error'
     ? () => { void requestLatestMessages(activeSessionId); }
@@ -717,6 +756,10 @@ export function useChatSessionState({
     if (!isActive || !scrollContainerRef.current) return;
 
     const container = scrollContainerRef.current;
+    if (isBottomJumpActive(container)) {
+      pinBottomJump(container);
+      return;
+    }
     if (pendingScrollRestoreRef.current) {
       const { height, top, anchor, anchorOffset } = pendingScrollRestoreRef.current;
       if (anchor?.isConnected && anchorOffset !== null) {
@@ -737,7 +780,8 @@ export function useChatSessionState({
         ? scrollPositionRef.current.top
         : container.scrollHeight;
     }
-  }, [blockBottomFollow, chatMessages.length, isActive, isUserScrolledUp, searchNavigation, unreadIndex]);
+  }, [blockBottomFollow, chatMessages.length, isActive, isBottomJumpActive, isUserScrolledUp, pinBottomJump,
+    searchNavigation, unreadIndex, visibleMessageCount]);
 
   // Reset scroll/pagination state on session change
   useEffect(() => {
@@ -1187,6 +1231,19 @@ export function useChatSessionState({
     return () => container.removeEventListener('scroll', handleScroll);
   }, [handleScroll]);
 
+  useEffect(() => {
+    const container = scrollContainerRef.current;
+    const content = container?.querySelector('[data-transcript-content]');
+    if (!isActive || !container || !content || typeof ResizeObserver === 'undefined') return;
+
+    const observer = new ResizeObserver(() => {
+      if (isBottomJumpActive(container)) pinBottomJump(container);
+    });
+    observer.observe(content);
+    observer.observe(container);
+    return () => observer.disconnect();
+  }, [historyVisit, isActive, isBottomJumpActive, pinBottomJump]);
+
   // "Load all" overlay visibility is driven by scroll-to-top in handleScroll;
   // timers are cleared on session change via the reset effect above.
 
@@ -1292,6 +1349,7 @@ export function useChatSessionState({
   // then scroll to the row's wrapper, which is in the DOM as soon as the row
   // is inside the window, mounted or not.
   const revealMessage = useCallback((message: ChatMessage) => {
+    bottomJumpEndRef.current = null;
     const search = activeSearchRef.current;
     if (search) {
       activeSearchRef.current = null;
