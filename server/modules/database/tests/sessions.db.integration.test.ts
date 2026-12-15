@@ -3,6 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import Database from 'better-sqlite3';
 
 import { closeConnection } from '@/modules/database/connection.js';
 import { initializeDatabase } from '@/modules/database/init-db.js';
@@ -219,5 +220,35 @@ test('a fork keeps the permission mode of the session it was branched from', asy
       model: 'opus', effort: 'high', permissionMode: 'plan',
     });
     assert.equal(sessionsDb.getSessionById('fork')?.permission_mode, 'plan');
+  });
+});
+
+test('Codex titles follow native edits for mapped and imported sessions without overwriting local names', async () => {
+  await withIsolatedDatabase(() => {
+    const previous = process.env.CODEX_HOME;
+    const home = path.dirname(process.env.DATABASE_PATH!);
+    process.env.CODEX_HOME = home;
+    const state = new Database(path.join(home, 'state_5.sqlite'));
+    try {
+      state.exec("CREATE TABLE threads(id TEXT PRIMARY KEY, title TEXT); INSERT INTO threads VALUES ('native', '첫 네 어절 뒤 제목까지'), ('external', 'Imported')");
+      sessionsDb.createAppSession('app', 'codex', '/workspace/demo', 'Short');
+      assert.equal(sessionsDb.getSessionById('app')?.custom_name, 'Short');
+      sessionsDb.assignProviderSessionId('app', 'native');
+      sessionsDb.createSession('external', 'codex', '/workspace/demo', 'Old');
+      sessionsDb.createSession('other', 'claude', '/workspace/demo', 'Claude');
+      assert.equal(sessionsDb.getSessionById('external')?.custom_name, 'Imported');
+      assert.equal(sessionsDb.getSessionByProviderSessionId('native')?.custom_name, '첫 네 어절 뒤 제목까지');
+      state.exec("UPDATE threads SET title = 'Changed' WHERE id = 'native'");
+      assert.equal(sessionsDb.getSessionName('app', 'codex'), 'Changed');
+      assert.equal(sessionsDb.getSessionById('other')?.custom_name, 'Claude');
+      state.exec("UPDATE threads SET title = ' '");
+      assert.equal(sessionsDb.getSessionById('app')?.custom_name, 'Short');
+      state.exec('DROP TABLE threads');
+      assert.equal(sessionsDb.getSessionById('app')?.custom_name, 'Short');
+    } finally {
+      state.close();
+      if (previous === undefined) delete process.env.CODEX_HOME;
+      else process.env.CODEX_HOME = previous;
+    }
   });
 });

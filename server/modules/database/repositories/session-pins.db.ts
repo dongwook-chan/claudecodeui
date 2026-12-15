@@ -1,3 +1,4 @@
+import { sessionDisplayName } from '@/modules/database/repositories/session-title.db.js';
 import { getConnection } from '@/modules/database/connection.js';
 import type { SessionPinRecord } from '@/shared/index.js';
 
@@ -5,8 +6,8 @@ import type { SessionPinRecord } from '@/shared/index.js';
 export const sessionPinsDb = {
   /** Visible pins are independent of recent-session pages; archived items stay hidden until restored. */
   list(userId: number): SessionPinRecord[] {
-    return getConnection().prepare(`
-      SELECT sessions.session_id, sessions.provider, sessions.project_path, sessions.forked_from_session_id,
+    const rows = getConnection().prepare(`
+      SELECT sessions.provider_session_id, sessions.session_id, sessions.provider, sessions.project_path, sessions.forked_from_session_id,
              projects.project_id, projects.custom_project_name, sessions.custom_name,
              COALESCE(sessions.updated_at, sessions.created_at) AS last_activity
       FROM session_pins
@@ -15,7 +16,10 @@ export const sessionPinsDb = {
       WHERE session_pins.user_id = ? AND sessions.isArchived = 0
         AND COALESCE(projects.isArchived, 0) = 0
       ORDER BY session_pins.pin_id DESC
-    `).all(userId) as SessionPinRecord[];
+    `).all(userId) as (SessionPinRecord & { provider_session_id: string | null })[];
+    return rows.map(({ provider_session_id, ...pin }) => ({
+      ...pin, custom_name: sessionDisplayName({ ...pin, provider_session_id }),
+    }));
   },
 
   /** Repeated pin requests preserve order; unpinning and pinning again puts a session first. */

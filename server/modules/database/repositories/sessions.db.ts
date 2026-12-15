@@ -1,3 +1,4 @@
+import { sessionDisplayName } from '@/modules/database/repositories/session-title.db.js';
 import { getConnection } from '@/modules/database/connection.js';
 import { codexHistoryReferencesDb } from '@/modules/database/repositories/codex-history-references.db.js';
 import { projectsDb } from '@/modules/database/repositories/projects.db.js';
@@ -77,6 +78,7 @@ function normalizeSessionRow<T extends SessionRow | null | undefined>(row: T): T
 
   return {
     ...row,
+    custom_name: sessionDisplayName(row),
     created_at: normalizeTimestamp(row.created_at) ?? row.created_at,
     updated_at: normalizeTimestamp(row.updated_at) ?? row.updated_at,
   };
@@ -1057,13 +1059,13 @@ export const sessionsDb = {
     const db = getConnection();
     const row = db
       .prepare(
-        `SELECT custom_name
+        `SELECT session_id, provider, provider_session_id, custom_name
          FROM sessions
          WHERE session_id = ? AND provider = ?`
       )
-      .get(sessionId, provider) as { custom_name: string | null } | undefined;
+      .get(sessionId, provider) as Pick<SessionRow, "session_id" | "provider" | "provider_session_id" | "custom_name"> | undefined;
 
-    return row?.custom_name ?? null;
+    return row ? sessionDisplayName(row) : null;
   },
 
   /**
