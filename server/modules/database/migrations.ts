@@ -2,6 +2,7 @@ import type { Database } from 'better-sqlite3';
 
 import {
   APP_CONFIG_TABLE_SCHEMA_SQL,
+  BOTS_TABLE_SCHEMA_SQL,
   LAST_SCANNED_AT_SQL,
   NOTIFICATION_CHANNEL_ENDPOINTS_TABLE_SCHEMA_SQL,
   PROJECTS_TABLE_SCHEMA_SQL,
@@ -657,6 +658,7 @@ export const runMigrations = (db: Database) => {
     addColumnToTableIfNotExists(db, 'sessions', sessionColumnNames, 'provider_project_path', 'TEXT');
     // Create after legacy session-table repairs so the foreign key names the canonical app id.
     db.exec(SESSION_PINS_TABLE_SCHEMA_SQL);
+    db.exec(BOTS_TABLE_SCHEMA_SQL);
     ensureProjectsForSessionPaths(db);
     db.exec(SESSION_SEND_RECEIPTS_TABLE_SCHEMA_SQL);
     db.exec(SESSION_RUNTIME_FAILURES_TABLE_SCHEMA_SQL);

@@ -38,7 +38,7 @@ test('selecting the same hit after the sidebar remounts creates a new search req
   const mount = (isMobile: boolean) => render(
     <UiPreferencesProvider>
       <Sidebar projects={[]} selectedProject={null} selectedSession={null} attentionSessionIds={new Set()}
-        onProjectSelect={noop} onSessionSelect={onSessionSelect} onNewSession={noop} isLoading={false}
+        onProjectSelect={noop} onOpenBotChat={noop} onSessionSelect={onSessionSelect} onNewSession={noop} isLoading={false}
         loadingProgress={null} onRefresh={noop} onShowSettings={noop} showSettings={false}
         settingsInitialTab="general" onCloseSettings={noop} isMobile={isMobile} />
     </UiPreferencesProvider>,
