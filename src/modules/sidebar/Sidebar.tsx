@@ -21,6 +21,7 @@ type SidebarProps = {
   selectedSession: ProjectSession | null;
   attentionSessionIds: ReadonlySet<string>;
   onProjectSelect: (project: Project) => void;
+  onOpenBotChat: (sessionId: string) => void;
   onSessionSelect: (session: ProjectSession) => void;
   onNewSession: (project: Project) => void;
   onSessionsMoved?: (result: SessionMoveResult) => Promise<void>;
@@ -54,6 +55,7 @@ function Sidebar({
   selectedSession,
   attentionSessionIds,
   onProjectSelect,
+  onOpenBotChat,
   onSessionSelect,
   onNewSession,
   onSessionsMoved,
@@ -291,6 +293,7 @@ function Sidebar({
       ) : (
         <>
         <SidebarContent
+            onOpenBotChat={onOpenBotChat}
             isPWA={isPWA}
             isMobile={isMobile}
             isLoading={isLoading}
