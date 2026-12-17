@@ -9,7 +9,7 @@ import { useChatComposerState } from '@/modules/chat/hooks/useChatComposerState'
 import { api } from '@/shared/api';
 import { resetChatDrafts } from '@/shared/chatDrafts';
 import { SessionProtectionProvider } from '@/shared/context/SessionProtectionContext';
-import type { BotSummary } from '@/shared/types';
+import type { BotSummary, SendMessageWithAck } from '@/shared/types';
 
 const translate = (key: string) => key;
 vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: translate }) }));
@@ -17,7 +17,7 @@ const bot = { id: 'b', homePath: '/bot', name: 'QA', provider: 'codex', sessionI
 const other = { ...bot, id: 'c', homePath: '/other', name: 'Dev', provider: 'cursor', sessionId: 'other' } as const;
 const empty = { rules: [], projects: [], approvals: [], notices: [], suggestions: [] };
 const ok = (data: unknown) => Response.json({ success: true, data });
-const send = vi.fn(async () => 'accepted' as const);
+const send = vi.fn<SendMessageWithAck>(async () => 'accepted');
 const fetchMock = vi.fn(async (_url: string) => Response.json([]));
 
 function Composer({ target, id, running }: { target: BotSummary; id: string; running: boolean }) {
@@ -44,6 +44,10 @@ function view(target: BotSummary = bot, id = target.sessionId!, running = false)
 
 async function submit(text: string) {
   await screen.findByRole('button', { name: 'title' });
+  await submitComposer(text);
+}
+
+async function submitComposer(text: string) {
   fireEvent.change(screen.getByLabelText('input'), { target: { value: text } });
   await act(async () => { fireEvent.submit(screen.getByRole('form', { name: 'composer' })); });
 }
@@ -150,12 +154,55 @@ test('an unresolved bot list keeps the request in the composer until Home is kno
   render(view());
   const text = 'Every weekday at 9 am summarize the build';
   const input = screen.getByLabelText('input') as HTMLTextAreaElement;
-  fireEvent.change(input, { target: { value: text } });
-  await act(async () => { fireEvent.submit(screen.getByRole('form', { name: 'composer' })); });
+  await submitComposer(text);
   assert.equal(input.value, text);
   assert.equal(send.mock.calls.length, 0);
   await act(async () => { resolve(ok([bot])); });
   await submit(text);
   assert.ok(confirm());
   assert.equal(send.mock.calls.length, 0);
+});
+
+test.each([
+  '내일 오후 3시에 예약된 작업 목록 보여줘',
+  'Every Monday at 9 am show me my scheduled tasks',
+])('an existing schedule lookup sends one unchanged Home message: %s', async text => {
+  render(view());
+  await submit(text);
+  assert.equal(screen.queryByRole('dialog'), null);
+  assert.equal(vi.mocked(api.bots.automate).mock.calls.length, 0);
+  await waitFor(() => assert.equal(send.mock.calls.length, 1));
+  assert.equal(send.mock.calls[0][0].sessionId, bot.sessionId);
+  assert.equal(send.mock.calls[0][0].content, text);
+});
+
+const uuid = '12345678-1234-1234-1234-123456789abc';
+
+test.each(['/demo/repository', `/demo/repo-worktrees/bot-${uuid}`])('a failed catalog leaves %s in chat', async homePath => {
+  vi.mocked(api.bots.list).mockRejectedValue(new Error('offline'));
+  const project = { ...bot, id: 'regular', homePath, sessionId: 'ordinary' };
+  await act(async () => { render(view(project)); });
+  const text = 'In 30 minutes check the tests';
+  await submitComposer(text);
+  assert.equal(screen.queryByRole('dialog'), null);
+  assert.equal(vi.mocked(api.bots.automate).mock.calls.length, 0);
+  await waitFor(() => assert.equal(send.mock.calls.length, 1));
+  assert.equal(send.mock.calls[0][0].sessionId, project.sessionId);
+  assert.equal(send.mock.calls[0][0].content, text);
+});
+
+test('a failed catalog protects a possible Home until retry identifies the session', async () => {
+  const home = { ...bot, id: uuid, homePath: `/demo/.cloudcli-bots/${uuid}` };
+  vi.mocked(api.bots.list).mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce(ok([home]));
+  await act(async () => { render(view(home)); });
+  const text = 'In 30 minutes check the tests';
+  await submitComposer(text);
+  assert.equal((screen.getByLabelText('input') as HTMLTextAreaElement).value, text);
+  assert.equal(send.mock.calls.length, 0);
+  assert.equal(screen.queryByRole('dialog'), null);
+  fireEvent(window, new Event('online'));
+  await submit(text);
+  assert.ok(confirm());
+  assert.equal(send.mock.calls.length, 0);
+  assert.equal(vi.mocked(api.bots.automate).mock.calls.length, 0);
 });

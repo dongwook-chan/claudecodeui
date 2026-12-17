@@ -19,6 +19,8 @@ test('one-offs respect the supplied zone, date, noon, midnight and elapsed minut
     ['Tomorrow at 12 am check the tests', '2026-12-19T00:00', 'check the tests'],
     ['2026-12-31 23:59 run tests', '2026-12-31T23:59', 'run tests'],
     ['In 30 minutes check the tests', '2026-12-18T11:55:35', 'check the tests'],
+    ['내일 오후 3시에 빌드 확인 알림 예약해 줘', '2026-12-19T15:00', '빌드 확인 알림 예약해 줘'],
+    ['In 30 minutes create a reminder to check the tests', '2026-12-18T11:55:35', 'create a reminder to check the tests'],
     ['2시간 뒤에 결과 알려줘', '2026-12-18T13:25:35', '결과 알려줘'],
   ]) {
     const draft = parse(text);
@@ -62,6 +64,8 @@ test.each(['내일 3시에 확인해 줘', '오늘 오전 9시에 확인해 줘'
 
 test.each(['Tell me about schedules', 'Every weekday at 9 am I check the build', 'In 30 minutes what happens?',
   '오늘 날씨 알려줘', '매일 오전 9시에 예약 설정하는 방법 알려줘', '매주 월요일 오전 9시에 무슨 예약이 있어?', '예약 방법 알려줘', '내일 오후 3시에 회의가 있어',
+  '30분 뒤에 등록된 예약이 있는지 확인해 줘', 'In 30 minutes list my reminders',
+  'Tomorrow at 3 pm check what is scheduled', '매주 월요일 오전 9시에 기존 예약 알려주세요',
   'check the tests', '/btw Every weekday at 9 am check the tests',
 ])('leaves ordinary conversation alone: %s', text => {
   assert.equal(parseHomeSchedule(text, now, zone), null);

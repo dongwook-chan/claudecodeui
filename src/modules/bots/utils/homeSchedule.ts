@@ -17,6 +17,15 @@ function clock(hour: string, minute?: string, period?: string) {
   return h > 23 || m > 59 ? '' : String(h).padStart(2, '0') + ':' + String(m).padStart(2, '0');
 }
 
+// A leading time can filter existing schedules. Require a lookup verb as well
+// so requests to create a reminder or schedule another task still open review.
+function isScheduleLookup(input: string) {
+  if (/(예약|일정|스케줄|알림)/.test(input)
+    && /(?:보여|알려|찾아|확인해|조회해|나열해)\s*(?:줘요?|주세요|주십시오)?[.!。]*$/.test(input)) return true;
+  return /^(?:please\s+)?(?:show|list|find|check|tell|look up)\b/i.test(input)
+    && /\b(?:schedules?|scheduled|reminders?|automations?)\b/i.test(input);
+}
+
 /** BotAutomations intercepts only a leading schedule followed by a request.
  * Keep unclear times empty so the form requires a choice before saving. */
 export function parseHomeSchedule(text: string, now: number, zone: string): BotTrigger | null {
@@ -29,7 +38,7 @@ export function parseHomeSchedule(text: string, now: number, zone: string): BotT
   const duration = input.match(/^(in|every)\s+(\d+)\s*(minutes?|mins?|hours?|hrs?)\b,?\s+(.+)$/is);
   if (relative || duration) {
     const prompt = relative?.[4] ?? duration![4];
-    if (relative ? !koRequest.test(prompt) : !enRequest.test(prompt)) return null;
+    if (isScheduleLookup(prompt) || !(relative ? koRequest.test(prompt) : enRequest.test(prompt))) return null;
     const count = Number(relative?.[1] ?? duration![2]);
     const minutes = count * (/^(시간|h)/i.test(relative?.[2] ?? duration![3]) ? 60 : 1);
     if (relative?.[3] === '마다' || duration?.[1].toLowerCase() === 'every') {
@@ -52,7 +61,7 @@ export function parseHomeSchedule(text: string, now: number, zone: string): BotT
   if (!prefix && /^(오늘|내일|모레)$/.test(day) && /^(날씨|일정|예약|스케줄)/.test(rest)) return null;
   const task = rest.slice(prefix?.[0].length ?? 0).trim();
   const prompt = task.replace(/^(?:or\s+\d{1,2}(?::\d\d)?\s*(?:am|pm)?|(?:UTC|GMT|[KEPCJ][SD]T)|[A-Za-z_]+\/[A-Za-z_]+)\s+/i, '');
-  if (!prompt || !(koRequest.test(prompt) || enRequest.test(prompt))) return null;
+  if (!prompt || isScheduleLookup(prompt) || !(koRequest.test(prompt) || enRequest.test(prompt))) return null;
   let time = krTime ? clock(krTime[2], krTime[3] ?? krTime[4], krTime[1])
     : enTime ? clock(enTime[1], enTime[2], enTime[3]) : '';
   if (prompt !== task || /^(또는|혹은|아니면|그리고|다시\s*오[전후])/.test(task)) time = '';

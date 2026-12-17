@@ -4,6 +4,7 @@ import { BotCatalog } from '@/modules/bots/context/useBotCatalog';
 import { parseHomeSchedule } from '@/modules/bots/utils/homeSchedule';
 import { api, readApiJson } from '@/shared/api';
 import type { BotSummary, BotUnread } from '@/shared/types';
+import { reservedBotProjectKind } from '@/shared/utils';
 
 /** Workspace and sidebar share one list so removing a bot immediately restores its ordinary project. */
 export function BotCatalogProvider({ children }: { children: ReactNode }) {
@@ -15,14 +16,18 @@ export function BotCatalogProvider({ children }: { children: ReactNode }) {
   }, []);
   // Only summaries are loaded here. Roles and memory stay on the server until settings are opened.
   const [bots, updateBots] = useState<BotSummary[] | null>(null);
-  const reviewSchedule = useCallback<ContextType<typeof BotCatalog>['reviewSchedule']>((path, session, text, attachments) => {
-    if (reviewer.current) return reviewer.current(path, session, text, attachments);
-    // On initial load the composer can become interactive before the bot list.
-    if (!bots && parseHomeSchedule(text, Date.now(), Intl.DateTimeFormat().resolvedOptions().timeZone)) return 'unavailable';
-    return 'chat';
-  }, [bots]);
   // A failed lookup must leave regular projects accessible.
   const [failed, setFailed] = useState(false);
+  const reviewSchedule = useCallback<ContextType<typeof BotCatalog>['reviewSchedule']>((path, session, text, attachments) => {
+    if (reviewer.current) return reviewer.current(path, session, text, attachments);
+    // Wait during startup. After failure, only an unconfirmed Home needs protection.
+    // A cached bot still identifies its side chats even if a refresh failed.
+    const unresolved = failed
+      ? reservedBotProjectKind(path) === 'home' && !bots?.some(bot => bot.homePath === path)
+      : !bots;
+    if (unresolved && parseHomeSchedule(text, Date.now(), Intl.DateTimeFormat().resolvedOptions().timeZone)) return 'unavailable';
+    return 'chat';
+  }, [bots, failed]);
   // Share overlapping requests. A local edit or unmount invalidates any older response.
   const pendingList = useRef<Promise<void> | null>(null);
   const setBots = useCallback((change: SetStateAction<BotSummary[] | null>) => {

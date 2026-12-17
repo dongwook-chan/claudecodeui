@@ -326,6 +326,17 @@ export const getPageTitle = (
 
 // ---------------------------
 
+//----------------- BOT WORKSPACES ------------
+
+/** Sidebar and chat can recognize reserved UUID directories before the catalog loads.
+ * Only the home directory can host Home Chat. Its session still needs catalog confirmation. */
+export function reservedBotProjectKind(fullPath: string) {
+  const match = /(?:(\/\.cloudcli-bots\/)|-worktrees\/bot-)[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}\/?$/i.exec(fullPath.replace(/\\/g, '/'));
+  return match ? (match[1] ? 'home' : 'worker') : null;
+}
+
+// ---------------------------
+
 //----------------- SLASH COMMANDS ------------
 
 /**

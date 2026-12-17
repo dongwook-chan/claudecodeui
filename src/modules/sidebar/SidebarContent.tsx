@@ -4,6 +4,7 @@ import type { TFunction } from 'i18next';
 
 import { BotList, useBotCatalog } from '@/modules/bots';
 import { LLMProviderLogo, ScrollArea } from '@/shared/ui';
+import { reservedBotProjectKind } from '@/shared/utils';
 import type { ArchivedProjectListItem, ArchivedSessionListItem, ConversationSearchResults, Project, RecentConversationListItem, ReleaseInfo, SearchProgress, SidebarProjectListProps, SidebarSearchMode } from '@/shared/types';
 import { formatCompactAge, getAllSessions } from '@/modules/sidebar/utils/sidebarProjectFormatting';
 import SidebarFooter from '@/modules/sidebar/SidebarFooter';
@@ -187,9 +188,7 @@ export default function SidebarContent({
   const archiveId = useId();
   const { bots } = useBotCatalog();
   const homes = new Set(bots?.map((bot) => bot.homePath));
-  // Reserved UUID directories cover startup, deleted bots and removed rules even before catalog hydration.
-  const ordinary = ({ fullPath }: Project) => !homes.has(fullPath)
-    && !/(?:\/\.cloudcli-bots\/|-worktrees\/bot-)[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}\/?$/i.test(fullPath.replace(/\\/g, '/'));
+  const ordinary = ({ fullPath }: Project) => !homes.has(fullPath) && !reservedBotProjectKind(fullPath);
   const ordinaryProjects = projects.filter(ordinary);
   const visibleProjects = showBotProjects ? projects : ordinaryProjects;
   const showConversationSearch = searchMode === 'conversations' && searchFilter.trim().length >= 2;
