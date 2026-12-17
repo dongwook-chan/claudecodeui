@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 
-import { act, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react';
+import { act, createEvent, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react';
 import { useMemo } from 'react';
 import { afterEach, beforeEach, test, vi } from 'vitest';
 
@@ -44,7 +44,7 @@ test('the composer offers both same-name bots after a space without choosing one
   assert.equal(onSelectBot.mock.calls.length, 0);
 });
 
-function Composer({ id, path }: { id: string; path: string }) {
+function Composer({ id, path, isLoading }: { id: string; path: string; isLoading: boolean }) {
   const selectedProject = useMemo(() => ({ ...project, fullPath: path }), [path]);
   const {
     botMentions, handleSubmit, textareaRef, input, handleInputChange, handleKeyDown,
@@ -53,7 +53,7 @@ function Composer({ id, path }: { id: string; path: string }) {
     selectedProject, selectedSession: { id }, currentSessionId: id, routeSessionId: id,
     provider: 'claude', permissionMode: 'default', cyclePermissionMode() {},
     resolvePermissionModeForProvider: () => 'default', currentProviderModel: 'mock', currentProviderEffort: 'low',
-    isLoading: false, canAbortSession: false, tokenBudget: null, socketReady: true, isConnected: true,
+    isLoading, canAbortSession: false, tokenBudget: null, socketReady: true, isConnected: true,
     sendMessageWithAck: send, sendMessage: vi.fn(), scrollToBottom() {}, addMessage() {},
     setIsUserScrolledUp() {}, setPendingPermissionRequests() {},
   });
@@ -71,13 +71,81 @@ function Composer({ id, path }: { id: string; path: string }) {
     })}
   </>;
 }
-const view = (id = 'origin', path = project.fullPath) =>
-  <BotCatalogProvider><Composer id={id} path={path} /></BotCatalogProvider>;
+const view = (id = 'origin', path = project.fullPath, isLoading = false) =>
+  <BotCatalogProvider><Composer id={id} path={path} isLoading={isLoading} /></BotCatalogProvider>;
 const input = () => screen.getByLabelText('composer') as HTMLTextAreaElement;
 const type = (value: string) => fireEvent.change(input(), { target: { value } });
 const press = (key: string) => fireEvent.keyDown(input(), { key });
 const confirm = () => screen.getByRole('button', { name: 'Send to bot' }) as HTMLButtonElement;
 const edit = (value: string) => fireEvent.change(screen.getByLabelText('Request to share'), { target: { value } });
+
+test('IME Enter leaves same-name bot candidates and the draft untouched until explicit selection and confirmation', async () => {
+  const queue = vi.spyOn(api.user, 'appendQueuedMessage');
+  render(view());
+  const draft = 'DRAFT @리뷰';
+  fireEvent.compositionStart(input());
+  type(draft);
+  await screen.findByText('c');
+  const uncancelled = fireEvent.keyDown(input(), { key: 'Enter', isComposing: true, keyCode: 229 });
+  fireEvent.compositionEnd(input(), { data: '뷰' });
+  assert.equal(send.mock.calls.length, 0);
+  assert.equal(uncancelled, true);
+  assert.equal(input().value, draft);
+  assert.equal(screen.queryByRole('dialog'), null);
+  assert.ok(screen.getByText('b'));
+  assert.ok(screen.getByText('c'));
+
+  // The first non-IME Enter should only highlight the first row.
+  press('Enter');
+  assert.equal(screen.queryByRole('dialog'), null);
+  press('ArrowDown');
+  press('Enter');
+  edit('share only this');
+  const calls = vi.mocked(api.bots.mention).mock.calls;
+  assert.equal(calls.length, 0);
+  fireEvent.click(confirm());
+  await screen.findByText('Answer');
+  assert.equal(calls.length, 1);
+  const [id, { requestId, ...body }] = calls[0];
+  assert.equal(id, 'c');
+  assert.match(requestId, /^[a-f0-9]{32}$/);
+  assert.deepEqual(body, { content: 'share only this', revision: bots[1].mentionRevision });
+  assert.equal(send.mock.calls.length, 0);
+  assert.equal(queue.mock.calls.length, 0);
+});
+
+test.each([{ isComposing: true }, { keyCode: 229 }])('IME Enter %o cannot accept a highlighted bot or send on cancel', async flags => {
+  const queue = vi.spyOn(api.user, 'appendQueuedMessage');
+  render(view('busy', project.fullPath, true));
+  type('DRAFT @리뷰');
+  await screen.findByText('c');
+  press('ArrowDown');
+  const enter = createEvent.keyDown(input(), { key: 'Enter', ...flags });
+  await act(async () => { fireEvent(input(), enter); });
+  assert.equal(queue.mock.calls.length, 0);
+  assert.equal(enter.defaultPrevented, false);
+  assert.equal(input().value, 'DRAFT @리뷰');
+  assert.equal(screen.queryByRole('dialog'), null);
+  press('Enter');
+  edit('discard');
+  fireEvent.click(screen.getByText('Cancel'));
+  assert.equal(vi.mocked(api.bots.mention).mock.calls.length, 0);
+  assert.equal(send.mock.calls.length, 0);
+  assert.equal(queue.mock.calls.length, 0);
+});
+
+test('Escape restores ordinary desktop IME Enter even if the draft still matches a bot', async () => {
+  render(view());
+  const draft = 'DRAFT @리뷰';
+  type(draft);
+  await screen.findByText('c');
+  press('Escape');
+  assert.equal(screen.queryByText('c'), null);
+  fireEvent.keyDown(input(), { key: 'Enter', isComposing: true, keyCode: 229 });
+  await waitFor(() => assert.equal(send.mock.calls.length, 1));
+  assert.equal(send.mock.calls[0][0].content, draft);
+  assert.equal(vi.mocked(api.bots.mention).mock.calls.length, 0);
+});
 
 test('email, file, plain text and bot-side composers never select an implicit bot', async () => {
   vi.mocked(api.getFiles).mockImplementation(async () => Response.json([{ type: 'file', name: bot.name }]));

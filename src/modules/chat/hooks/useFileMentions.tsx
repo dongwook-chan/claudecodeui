@@ -282,7 +282,18 @@ export function useFileMentions({ selectedProject, input, setInput, textareaRef,
 
   const handleFileMentionsKeyDown = useCallback(
     (event: KeyboardEvent<HTMLTextAreaElement>): boolean => {
-      if (!showFileDropdown || event.nativeEvent?.isComposing) {
+      if (!showFileDropdown) {
+        return false;
+      }
+
+      // Leave Enter to the IME, but stop the composer from sending or queueing
+      // the draft. Some keyboards report only keyCode 229 during composition.
+      if (event.key === 'Enter' && (event.nativeEvent?.isComposing || event.nativeEvent?.keyCode === 229)
+          && filteredFiles.some(option => 'bot' in option)) {
+        return true;
+      }
+
+      if (event.nativeEvent?.isComposing) {
         return false;
       }
 
