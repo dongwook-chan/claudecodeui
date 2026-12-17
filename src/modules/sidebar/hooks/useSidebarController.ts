@@ -4,6 +4,7 @@ import type { TFunction } from 'i18next';
 import { ApiRequestError, api, readApiJson } from '@/shared/api';
 import { carrySessionReadPosition } from '@/shared/utils';
 import { subscribeToUserPreferences } from '@/shared/userSettings';
+import { useBotCatalog } from '@/modules/bots';
 import { usePaletteOps } from '@/modules/command-palette';
 import type { ArchivedProjectListItem, ArchivedSessionListItem, ConversationProjectResult, ConversationSearchResults, LLMProvider, Project, ProjectSession, ProjectSortOrder, RecentConversationListItem, SearchProgress, ActiveSidebarRename, PendingSidebarDeletion, PendingSessionRemoval, ServerEvent, SessionMoveResult, SessionRemovalPreview, SessionTitleSearchResult, SessionWithProvider, SidebarSearchMode, SidebarSessionSelection } from '@/shared/types';
 import {
@@ -1358,12 +1359,14 @@ export function useSidebarController({
     }
   }, [fetchArchivedSessions, onRefresh, t]);
 
+  const { refreshBots } = useBotCatalog();
   const refreshProjects = useCallback(async () => {
     setIsRefreshing(true);
     try {
       await Promise.all([
         Promise.resolve(onRefresh()),
         fetchArchivedSessions(),
+        refreshBots(),
         searchMode === 'conversations'
           ? fetchRecentConversationsPage(0, 'reload')
           : Promise.resolve(),
@@ -1371,7 +1374,7 @@ export function useSidebarController({
     } finally {
       setIsRefreshing(false);
     }
-  }, [fetchArchivedSessions, fetchRecentConversationsPage, onRefresh, searchMode]);
+  }, [fetchArchivedSessions, fetchRecentConversationsPage, onRefresh, refreshBots, searchMode]);
 
   const updateSessionSummary = useCallback(
     // `_projectId` and `_provider` are preserved for compatibility with
