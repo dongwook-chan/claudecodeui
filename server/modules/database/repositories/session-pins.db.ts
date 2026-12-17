@@ -1,3 +1,4 @@
+import { BOT_SESSION_SQL } from '@/modules/database/repositories/sessions.db.js';
 import { sessionDisplayName } from '@/modules/database/repositories/session-title.db.js';
 import { getConnection } from '@/modules/database/connection.js';
 import type { SessionPinRecord } from '@/shared/index.js';
@@ -9,6 +10,7 @@ export const sessionPinsDb = {
     const rows = getConnection().prepare(`
       SELECT sessions.provider_session_id, sessions.session_id, sessions.provider, sessions.project_path, sessions.forked_from_session_id,
              projects.project_id, projects.custom_project_name, sessions.custom_name,
+             ${BOT_SESSION_SQL} AS bot_session,
              COALESCE(sessions.updated_at, sessions.created_at) AS last_activity
       FROM session_pins
       JOIN sessions ON sessions.session_id = session_pins.session_id
