@@ -2097,3 +2097,19 @@ export type SessionRuntimeFailure = {
     transportCode: string | null;
   };
 };
+
+// ---------------------------
+//----------------- BOT LOOK AROUND ------------
+/**
+ * Stored choices used by the bot dispatcher and optional external readers.
+ * Local rules omit external keys. Older JSON may include empty or disabled
+ * values, which must never opt the user into a network request.
+ */
+export type BotLookOptions = { sessions: boolean; github?: string; slack?: boolean; linear?: boolean };
+
+/**
+ * One read-only observation for Look Around. Only the label goes to the model.
+ * The dispatcher attaches the originating reader's link by index, so generated
+ * suggestions cannot introduce their own URLs.
+ */
+export type BotLookSignal = { label: string; link?: string };

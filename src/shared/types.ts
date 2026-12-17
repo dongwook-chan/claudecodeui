@@ -2187,9 +2187,6 @@ export type BotTrigger = {
   cadence?: string;
   weekdaysOnly?: boolean;
   sessions?: boolean;
-  github?: string;
-  slack?: boolean;
-  linear?: boolean;
   prompt: string;
   at?: number;
   minutes: number;
@@ -2201,8 +2198,7 @@ export type BotWorkerStatus = 'running' | 'decision' | 'approval' | 'sent' | 'er
 
 /** Scheduler status and the most recent messages visible to this bot's owner. */
 export type BotActivity = {
-  connections: { slack: boolean; linear: boolean };
-  sources: { sessions: boolean; github: string; slack: boolean; linear: boolean } | null;
+  sources: { sessions: boolean } | null;
   suggestions: Array<{ id: string; title: string; why: string; ask: string; link: string | null; updatedAt: number }>;
   projects: Array<{ id: string; name: string }>;
   approvals: Array<{ sessionId: string; title: string }>;

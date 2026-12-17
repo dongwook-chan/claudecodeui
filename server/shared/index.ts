@@ -66,3 +66,7 @@ export { readQueuedChatMessage } from './utils.js';
 // Provider synchronizers use these shared contracts and helpers for native fork imports.
 export type { ProviderTranscriptSession } from './types.js';
 export { getOpenCodeDatabasePath, normalizeProviderTimestamp, readJsonRecord, unwrapJsonStringLiteral } from './utils.js';
+
+// Look Around shares observation handling with its optional external readers.
+export type { BotLookOptions, BotLookSignal } from './types.js';
+export { cleanBotLookText } from './utils.js';

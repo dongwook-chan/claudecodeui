@@ -148,8 +148,8 @@ export function BotAutomations({ bot, home, onOpen }: Props) {
       )}
       <Dialog open={open} onOpenChange={setOpen}>
         <DialogContent aria-labelledby="automations-title"
-          className="max-h-[90dvh] w-[calc(100%-2rem)] max-w-lg overflow-y-auto gap-3 p-5 text-sm">
-          <DialogTitle id="automations-title" className="not-sr-only text-lg font-semibold">{t('title')} · {bot.name}</DialogTitle>
+          className="max-h-[90dvh] w-[calc(100%-2rem)] max-w-lg gap-3 overflow-y-auto p-5 text-sm">
+          <DialogTitle id="automations-title" className="not-sr-only min-w-0 break-words pr-6 text-lg font-semibold">{t('title')} · {bot.name}</DialogTitle>
           {error && <p role="alert" className="text-destructive">{error}</p>}
           {data && (
             <>
@@ -242,11 +242,8 @@ export function BotAutomations({ bot, home, onOpen }: Props) {
                 <section key={rule.id} className="min-w-0 space-y-1 rounded-lg border border-border p-3">
                   <div className="font-medium">{t(rule.kind)} {rule.proactive ? '· ' + t('proactive') : ''}
                     {rule.minutes > 0 && ' · ' + t('every', { minutes: rule.minutes })}</div>
-                  {rule.kind === 'look' && data.sources && (
-                    <p className="text-xs text-muted-foreground">
-                      {[data.sources.sessions && t('sessions'), data.sources.github, data.sources.slack && 'Slack',
-                        data.sources.linear && 'Linear'].filter(Boolean).join(' · ')}
-                    </p>
+                  {rule.kind === 'look' && data.sources?.sessions && (
+                    <p className="text-xs text-muted-foreground">{t('sessions')}</p>
                   )}
                   {rule.schedule && <p className="text-xs text-muted-foreground">{describeSchedule(rule.schedule)}</p>}
                   <p className="break-words">{rule.prompt}</p>
@@ -255,7 +252,14 @@ export function BotAutomations({ bot, home, onOpen }: Props) {
                       : t(rule.kind === 'worker' && rule.state === 'sent' ? 'finished' : 'state.' + rule.state)}
                     {rule.lastAt && ' · ' + format(rule.lastAt)}</div>
                   {!!rule.enabled && <p className="text-xs">{t('next')} · {format(rule.nextAt)}</p>}
-                  {rule.detail && <p className="whitespace-pre-wrap break-words text-xs">{rule.detail}</p>}
+                  {rule.detail && (
+                    <p className="whitespace-pre-wrap break-words text-xs">
+                      {/* Older Look Around results append a list of unavailable external sources. */}
+                      {rule.kind === 'look'
+                        ? rule.detail.replace(/(^|\n)Unavailable: .+$/, rule.state === 'partial' ? '' : '$1' + t('state.partial'))
+                        : rule.detail}
+                    </p>
+                  )}
                   <div className="flex flex-wrap justify-end gap-1">
                     {rule.workerSession && (
                       <Button size="sm" variant="outline" onClick={() => navigate(rule.workerSession!)}>{t('openWorker')}</Button>
@@ -290,13 +294,24 @@ export function BotAutomations({ bot, home, onOpen }: Props) {
                   <>
                     <label className="block space-y-1">
                       <span>{t('cadence')} · {draft.zone}</span>
-                      <select className="w-full rounded-md border border-input bg-background p-2" value={draft.cadence}
-                        onChange={(event) => setDraft({ ...draft, cadence: event.target.value })}>
-                        {['4h', '2h', 'twice', 'morning', 'interval'].map((key) => (
-                          <option key={key} value={key}>{t('frequency.' + key)}</option>
-                        ))}
+                      <select className="w-full rounded-md border border-input bg-background p-2"
+                        value={draft.cadence === '4h' ? '4h' : 'custom'}
+                        onChange={(event) => setDraft({ ...draft, cadence: event.target.value === '4h' ? '4h' : 'interval' })}>
+                        <option value="4h">{t('frequency.4h')}</option>
+                        <option value="custom">{t('custom')}</option>
                       </select>
                     </label>
+                    {draft.cadence !== '4h' && (
+                      <label className="block space-y-1">
+                        <span>{t('customCadence')}</span>
+                        <select className="w-full rounded-md border border-input bg-background p-2" value={draft.cadence}
+                          onChange={(event) => setDraft({ ...draft, cadence: event.target.value })}>
+                          {['interval', '2h', 'twice', 'morning'].map((key) => (
+                            <option key={key} value={key}>{t('frequency.' + key)}</option>
+                          ))}
+                        </select>
+                      </label>
+                    )}
                     {draft.cadence !== 'interval' && (
                       <label className="flex items-center gap-2">
                         <input type="checkbox" checked={draft.weekdaysOnly}
@@ -365,18 +380,6 @@ export function BotAutomations({ bot, home, onOpen }: Props) {
                             onChange={(event) => setDraft({ ...draft, sessions: event.target.checked })} />
                           {t('sessions')}
                         </label>
-                        <label className="block space-y-1">
-                          <span>{t('github')}</span>
-                          <Input placeholder="owner/repository or owner/repository#123" maxLength={140} value={draft.github ?? ''}
-                            onChange={(event) => setDraft({ ...draft, github: event.target.value.trim() })} />
-                        </label>
-                        {(['slack', 'linear'] as const).map((key) => (
-                          <label key={key} className="flex items-center gap-2">
-                            <input type="checkbox" disabled={!data.connections?.[key]} checked={!!draft[key]}
-                              onChange={(event) => setDraft({ ...draft, [key]: event.target.checked })} />
-                            {key === 'slack' ? 'Slack' : 'Linear'} {!data.connections?.[key] && t('notConnected')}
-                          </label>
-                        ))}
                         <p className="text-xs text-muted-foreground">{t('sourcesHint')}</p>
                       </fieldset>
                     )}
@@ -392,7 +395,7 @@ export function BotAutomations({ bot, home, onOpen }: Props) {
                   </label>
                 )}
                 {!['memory', 'worker', 'look'].includes(draft.kind) && <p className="text-xs text-muted-foreground">{t('cost')}</p>}
-                <div className="flex justify-end gap-2">
+                <div className="flex flex-wrap justify-end gap-2">
                   <Button type="button" variant="outline" onClick={() => setOpen(false)}>{t('close')}</Button>
                   <Button type="submit" disabled={busy || draft.days?.length === 0 || (draft.kind === 'worker' && !draft.projectId)}>
                     {t(draft.kind === 'worker' ? 'delegate' : 'add')}

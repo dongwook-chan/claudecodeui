@@ -202,14 +202,12 @@ export function BotList({ selectedPath, search = '', projects = [], onOpen }: Bo
       <Dialog open={Boolean(draft)} onOpenChange={(open) => { if (!open && !busy) close(); }}>
         {draft && (
           <DialogContent aria-labelledby="bot-title" className="max-h-[90dvh] w-[calc(100%-2rem)] overflow-y-auto p-5">
-            <form className="space-y-4" onSubmit={(event) => { event.preventDefault(); save(draft); }}>
+            <form className="min-w-0 space-y-4" onSubmit={(event) => { event.preventDefault(); save(draft); }}>
               <DialogTitle id="bot-title" className="not-sr-only flex items-center gap-2 text-lg font-semibold">
                 <Bot className="size-5" />{removing ? t('remove') : draft.id ? t('edit') : t('create')}
               </DialogTitle>
               {removing ? <p className="text-sm">{t('keep', { name: draft.name })}</p> : (
                 <>
-                  {!draft.id && <BotProfileImport onApply={(profile) =>
-                    setDraft({ ...draft, ...profile, template: profile.role ? undefined : draft.template })} />}
                   {!draft.id && !draft.role && (
                     <fieldset className="min-w-0 space-y-2">
                       <legend className="text-sm font-medium">{t('templates.label')}</legend>
@@ -223,16 +221,23 @@ export function BotList({ selectedPath, search = '', projects = [], onOpen }: Bo
                       </div>
                     </fieldset>
                   )}
-                  {!draft.id && (!draft.role || draft.template) && (
-                    <select aria-label={t('templates.all')} className={FIELD} value={draft.template ?? ''}
-                      onChange={(event) => chooseTemplate(draft, event.target.value)}>
-                      <option value="">{draft.template ? t('templates.scratch') : t('templates.all')}</option>
-                      {Object.entries(TEMPLATE_GROUPS).map(([group, keys]) => (
-                        <optgroup key={group} label={t('templates.' + group)}>
-                          {keys.map((key) => <option key={key} value={key}>{t('templates.' + key)}</option>)}
-                        </optgroup>
-                      ))}
-                    </select>
+                  {!draft.id && (
+                    <details className="min-w-0 space-y-2 text-sm">
+                      <summary className="cursor-pointer font-medium">{t('advanced')}</summary>
+                      {(!draft.role || draft.template) && (
+                        <select aria-label={t('templates.all')} className={FIELD} value={draft.template ?? ''}
+                          onChange={(event) => chooseTemplate(draft, event.target.value)}>
+                          <option value="">{draft.template ? t('templates.scratch') : t('templates.all')}</option>
+                          {Object.entries(TEMPLATE_GROUPS).map(([group, keys]) => (
+                            <optgroup key={group} label={t('templates.' + group)}>
+                              {keys.map((key) => <option key={key} value={key}>{t('templates.' + key)}</option>)}
+                            </optgroup>
+                          ))}
+                        </select>
+                      )}
+                      <BotProfileImport onApply={(profile) =>
+                        setDraft({ ...draft, ...profile, template: profile.role ? undefined : draft.template })} />
+                    </details>
                   )}
                   <div className="grid gap-3 sm:grid-cols-[1fr_10rem]">
                     <label className="space-y-1 text-sm font-medium">

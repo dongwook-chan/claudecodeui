@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { File } from 'node:buffer';
 
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, test, vi } from 'vitest';
@@ -44,7 +45,14 @@ test('all 24 templates fill a local draft and protect user edits before creation
   const start = screen.getByRole('button', { name: 'create' });
   await waitFor(() => assert.ok(!start.hasAttribute('disabled')));
   fireEvent.click(start);
-  const picker = screen.getByLabelText('templates.all') as HTMLSelectElement;
+  const advanced = screen.getByText('advanced', { selector: 'summary' });
+  const group = advanced.closest('details');
+  assert.ok(group && !group.open);
+  assert.ok(!group.contains(screen.getByRole('group', { name: 'templates.label' })));
+  fireEvent.click(advanced);
+  const picker = within(group).getByLabelText('templates.all') as HTMLSelectElement;
+  assert.ok(group.open);
+  assert.ok(within(group).getByLabelText('label'));
   const roles = Array.from(picker.options, (option) => option.value).filter(Boolean);
   assert.equal(new Set(roles).size, 24);
   const name = screen.getByLabelText('name') as HTMLInputElement;
@@ -73,6 +81,30 @@ test('all 24 templates fill a local draft and protect user edits before creation
   assert.equal(profile.memory, 'Keep it short');
   assert.ok(!('template' in profile));
   assert.equal(automate.mock.calls.length, 0);
+});
+
+test('collapsing advanced options preserves previews and only explicit apply replaces the edited role', async () => {
+  vi.spyOn(api.bots, 'list').mockResolvedValue(ok([]));
+  const create = vi.spyOn(api.bots, 'create');
+  render(<BotCatalogProvider><BotList onOpen={vi.fn()} /></BotCatalogProvider>);
+  const start = screen.getByRole('button', { name: 'create' });
+  await waitFor(() => assert.ok(!start.hasAttribute('disabled')));
+  fireEvent.click(start);
+  fireEvent.change(screen.getByLabelText('name'), { target: { value: 'Personal' } });
+  fireEvent.change(screen.getByLabelText('role'), { target: { value: 'Edited' } });
+  const advanced = screen.getByText('advanced');
+  fireEvent.click(advanced);
+  fireEvent.click(screen.getByText('label'));
+  fireEvent.change(screen.getByLabelText('label'), { target: { files: [
+    new File(['Imported'], 'SOUL.md'), new File(['Notes'], 'MEMORY.md'),
+  ] } });
+  await screen.findByText('Imported');
+  fireEvent.click(advanced);
+  assert.ok(screen.getByDisplayValue('Edited'));
+  fireEvent.click(advanced);
+  fireEvent.click(screen.getByRole('button', { name: 'apply' }));
+  for (const value of ['Personal', 'Imported', 'Notes']) assert.ok(screen.getByDisplayValue(value));
+  assert.equal(create.mock.calls.length, 0);
 });
 
 test('creating a bot opens its Home Chat and reopening it keeps the same session', async () => {
@@ -107,6 +139,7 @@ test('editing preserves the revision and removing a bot requires confirmation', 
   render(<BotCatalogProvider><BotList onOpen={vi.fn()} /></BotCatalogProvider>);
   fireEvent.click(await screen.findByRole('button', { name: 'settings' }));
   fireEvent.change(await screen.findByDisplayValue(details.memory), { target: { value: 'Remember this' } });
+  assert.equal(screen.queryByText('advanced'), null);
   fireEvent.click(screen.getByRole('button', { name: 'save' }));
   await waitFor(() => assert.ok(!screen.queryByRole('dialog')));
   assert.deepEqual(update.mock.calls[0], ['a', {

@@ -43,9 +43,12 @@ test('bot homes survive restarts and fresh chats without overwriting edits or de
   await once(server, 'listening');
   t.after(() => { server.close(); });
   const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api/bots`;
+  // Only the loopback test client may use the real transport.
+  const localFetch = globalThis.fetch;
+  const external = t.mock.method(globalThis, 'fetch', async () => { throw new Error('Unexpected external request'); });
   type BotResponse = { id: string; name: string; sessionId: string; role: string; memory: string; projectIds: string[] };
   async function call<T = BotResponse>(method: string, url = '', body?: unknown, status = 200, user = owner) {
-    const response = await fetch(base + url, {
+    const response = await localFetch(base + url, {
       method, body: JSON.stringify(body), headers: { 'content-type': 'application/json', 'x-user': String(user) },
     });
     const payload = await response.json() as { data: T };
@@ -171,6 +174,12 @@ test('bot homes survive restarts and fresh chats without overwriting edits or de
       sends.push(input.content);
       return { started: true, error: null };
     });
+    // Creation, editing, reopening Home and reading automations must never opt a bot in.
+    const empty = await list();
+    assert.deepEqual(empty.rules, []);
+    assert.ok(!('connections' in empty));
+    assert.equal(getConnection().prepare('SELECT 1 FROM bot_look_options').get(), undefined);
+    assert.equal(external.mock.callCount(), 0);
     await call('GET', endpoint, undefined, 404, owner + 1);
     await call('POST', endpoint, { kind: 'interval', prompt: 'Wait', minutes: 1 }, 400);
     await call('POST', endpoint, { kind: 'once', prompt: 'Wait', at: 1 }, 400);
@@ -252,6 +261,10 @@ test('bot homes survive restarts and fresh chats without overwriting edits or de
     await call('POST', decide, { action: 'start' }, 404);
     assert.equal((await list()).suggestions.length, 0);
     assert.doesNotMatch(JSON.stringify(checked), /private task contents/);
+    const storedOptions = (id: string) => getConnection().prepare('SELECT options FROM bot_look_options WHERE rule_id = ?')
+      .pluck().get(id);
+    assert.deepEqual(JSON.parse(String(storedOptions(look.id))), { sessions: false });
+    assert.equal(external.mock.callCount(), 0);
     await control(look.id, 'remove');
     const { nextCalendarRun } = await import('@/modules/bots/services/bot-calendar.service.js');
     const schedule = { time: '09:00', days: [1, 2, 3, 4, 5], zone: 'Asia/Seoul' };
@@ -265,10 +278,50 @@ test('bot homes survive restarts and fresh chats without overwriting edits or de
     await call('POST', endpoint, { ...config, github: 'https://example.org/invalid' }, 400);
     await call('POST', endpoint, { ...config, cadence: 'unexpected' }, 400);
     assert.equal(botLook.settings(owner, { github: 'example/project#123' }).github, 'example/project#123');
-    const scheduled = (await add({ ...config, github: 'example/project' })).rules[0];
-    assert.ok(scheduled.nextAt > Date.now());
     sessionsDb.createAppSession('idle-project', 'codex', first.project_path, 'Code review');
     getConnection().prepare("UPDATE sessions SET updated_at=datetime('now', '-2 days') WHERE session_id='idle-project'").run();
+    const presets = { '4h': [8, 12, 16, 20], '2h': [8, 10, 12, 14, 16, 18, 20], twice: [8, 13], morning: [8], interval: null };
+    for (const [cadence, hours] of Object.entries(presets)) {
+      const weekdaysOnly = cadence !== 'twice';
+      const local = (await add({ ...config, cadence, weekdaysOnly, minutes: 35 })).rules[0];
+      assert.deepEqual(JSON.parse(String(storedOptions(local.id))), { sessions: true });
+      assert.ok(!('connections' in await list()));
+      const reading = await botLook.gather(owner, bot.id, local.id, projectIds, Date.now());
+      assert.deepEqual(reading.errors, []);
+      assert.deepEqual(reading.sources.map(source => source.link), ['/session/idle-project']);
+      const saved = () => getConnection().prepare('SELECT schedule, minutes FROM bot_automations WHERE id = ?').get(local.id);
+      const expected = { schedule: hours ? JSON.stringify({
+        time: '08:00', zone: config.zone, days: weekdaysOnly ? schedule.days : [0, 1, 2, 3, 4, 5, 6], hours,
+      }) : null, minutes: hours ? 0 : 35 };
+      assert.deepEqual(saved(), expected);
+      await control(local.id, 'pause');
+      await control(local.id, 'resume');
+      assert.deepEqual(saved(), expected);
+      await control(local.id, 'remove');
+    }
+    assert.equal(external.mock.callCount(), 0);
+    const scheduled = (await add({ ...config, github: 'example/project' })).rules[0];
+    assert.ok(scheduled.nextAt > Date.now());
+    const original = storedOptions(scheduled.id);
+    const legacyOptions = JSON.stringify({ sessions: true, github: 'example/project', slack: true, linear: true });
+    const setOptions = (value: unknown) => getConnection().prepare('UPDATE bot_look_options SET options = ? WHERE rule_id = ?')
+      .run(value, scheduled.id);
+    // Old local rows included disabled external keys. Reading them must stay offline.
+    const disabled = JSON.stringify({ sessions: true, github: '', slack: false, linear: false });
+    setOptions(disabled);
+    const localOnly = await botLook.gather(owner, bot.id, scheduled.id, projectIds, Date.now());
+    assert.deepEqual(localOnly.errors, []);
+    assert.equal(localOnly.sources[0].link, '/session/idle-project');
+    assert.equal(storedOptions(scheduled.id), disabled);
+    setOptions(legacyOptions);
+    closeConnection();
+    await initializeDatabase();
+    await list();
+    await control(scheduled.id, 'pause');
+    await control(scheduled.id, 'resume');
+    assert.equal(storedOptions(scheduled.id), legacyOptions);
+    assert.equal(external.mock.callCount(), 0);
+    setOptions(original);
     let invalidChecks = false;
     const fetchRemote = t.mock.method(globalThis, 'fetch', async (address: string) => {
       assert.ok(address.startsWith('https://api.github.com/repos/example/project/'));
@@ -326,6 +379,7 @@ test('bot homes survive restarts and fresh chats without overwriting edits or de
     await tick((await list()).rules[0].nextAt);
     assert.equal(asks, 3);
     await control(memory.id, 'remove');
+    assert.equal(external.mock.callCount(), 0);
 
     // Simulate a pre-link database, then reopen with the migration applied twice.
     const legacy = (await list()).notices;

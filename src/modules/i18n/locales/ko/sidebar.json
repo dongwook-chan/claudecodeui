@@ -41,6 +41,7 @@
     "workers": "워커",
     "workerNeedsYouCount": "응답 필요 {{count}}건",
     "workerRunningCount": "진행 중 {{count}}건",
+    "advanced": "고급 옵션 · 템플릿과 파일 가져오기",
     "importProfile": {
       "label": "역할·기억 가져오기",
       "hint": "SOUL.md와 MEMORY.md 중 하나 또는 둘 다 선택하세요. 비밀값이나 위험한 지시가 없는지 확인하세요. 적용하면 선택한 항목만 교체됩니다.",
@@ -182,18 +183,18 @@
       "less": "접기",
       "cadence": "점검 주기",
       "weekdaysOnly": "평일만",
+      "custom": "사용자 지정",
+      "customCadence": "세부 주기",
       "frequency": {
-        "4h": "4시간마다, 08:00~20:00",
+        "4h": "기본 · 4시간마다, 08:00~20:00",
         "2h": "2시간마다, 08:00~20:00",
         "twice": "하루 두 번, 08:00과 13:00",
         "morning": "매일 아침 08:00",
-        "interval": "직접 지정"
+        "interval": "분 단위 간격"
       },
       "sessions": "최근 7일의 연결 프로젝트 대화와 워커",
       "sources": "추가 점검 대상",
-      "github": "공개 GitHub 저장소 또는 PR (선택)",
-      "notConnected": "· 연결 안 됨",
-      "sourcesHint": "선택한 대화의 제목과 활동 상태, 외부 서비스 요약을 모델에 전달합니다. 다른 대화 본문은 수집하지 않습니다. 제안은 초안으로 열리며 직접 전송합니다."
+      "sourcesHint": "선택하면 대화 제목과 활동 상태를 모델에 전달합니다. 다른 대화 본문은 수집하지 않습니다. 제안은 초안으로 열리며 직접 전송합니다."
     },
     "unavailableModel": "선택한 모델이나 추론 강도를 사용할 수 없습니다. 다른 값을 선택하세요."
   },

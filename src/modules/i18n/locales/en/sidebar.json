@@ -41,6 +41,7 @@
     "workers": "Workers",
     "workerNeedsYouCount": "{{count}} needs you",
     "workerRunningCount": "{{count}} running",
+    "advanced": "Advanced · Templates and import",
     "importProfile": {
       "label": "Import role or memory",
       "hint": "Choose SOUL.md or MEMORY.md, or both. Review the text for secrets and unsafe instructions. Applying replaces only the selected fields.",
@@ -182,18 +183,18 @@
       "less": "Show fewer",
       "cadence": "Look around schedule",
       "weekdaysOnly": "Weekdays only",
+      "custom": "Custom",
+      "customCadence": "Custom schedule",
       "frequency": {
-        "4h": "Every 4 hours, 08:00–20:00",
+        "4h": "Default · 4h (08:00–20:00)",
         "2h": "Every 2 hours, 08:00–20:00",
         "twice": "Twice daily, 08:00 and 13:00",
         "morning": "Each morning at 08:00",
-        "interval": "Custom interval"
+        "interval": "Interval in minutes"
       },
       "sessions": "Linked chats and workers from the past 7 days",
       "sources": "Additional sources",
-      "github": "Public GitHub repository or PR (optional)",
-      "notConnected": "· Not connected",
-      "sourcesHint": "The model receives session titles, activity and selected source summaries. No chat transcripts are collected. Suggestions open as drafts. Only you can send them."
+      "sourcesHint": "If selected, the model receives session titles and activity. No chat transcripts are collected. Suggestions open as drafts. Only you can send them."
     },
     "unavailableModel": "This choice is unavailable. Pick another model or effort."
   },

@@ -2,7 +2,8 @@ import { randomUUID } from 'node:crypto';
 
 import { getConnection, projectsDb, sessionsDb } from '@/modules/database/index.js';
 import { chatRunRegistry } from '@/modules/websocket/index.js';
-import { AppError } from '@/shared/index.js';
+import { AppError, cleanBotLookText as clean } from '@/shared/index.js';
+import type { BotLookOptions, BotLookSignal as Signal } from '@/shared/index.js';
 
 const day = 86400000;
 const schedules = {
@@ -11,8 +12,6 @@ const schedules = {
   twice: [8, 13],
   morning: [8],
 };
-type Options = { sessions: boolean; github: string; slack: boolean; linear: boolean };
-type Signal = { label: string; link?: string };
 type Card = { title: string; why: string; ask: string; link: string | null };
 type Entry = Card & { id: string; status: string; updatedAt: number };
 
@@ -29,13 +28,16 @@ function connections(user: number) {
   };
 }
 
-function settings(user: number, input: Record<string, unknown>) {
+function settings(user: number, input: Record<string, unknown>): BotLookOptions {
   const { sessions = false, github = '', slack = false, linear = false } = input;
-  const available = connections(user);
   if (typeof sessions !== 'boolean' || typeof github !== 'string' || typeof slack !== 'boolean' ||
-    typeof linear !== 'boolean' || (slack && !available.slack) || (linear && !available.linear)) invalid();
+    typeof linear !== 'boolean') invalid();
+  if (slack || linear) {
+    const available = connections(user);
+    if ((slack && !available.slack) || (linear && !available.linear)) invalid();
+  }
   if (github && (!/^[a-z\d-]{1,39}\/[a-z\d_.-]{1,100}(?:#[1-9]\d{0,8})?$/i.test(github) || github.includes('..') || github.split('#')[0].endsWith('/.'))) invalid();
-  return { sessions, github, slack, linear };
+  return { sessions, ...(github && { github }), ...(slack && { slack }), ...(linear && { linear }) };
 }
 
 function hours(value: unknown) {
@@ -43,110 +45,15 @@ function hours(value: unknown) {
   return schedules[value as keyof typeof schedules];
 }
 
-function options(id: string): Options {
+function options(id: string): BotLookOptions {
   const row = getConnection().prepare('SELECT options FROM bot_look_options WHERE rule_id = ?').get(id) as
     { options: string } | undefined;
-  return row ? JSON.parse(row.options) : { sessions: false, github: '', slack: false, linear: false };
-}
-
-function clean(value: unknown, limit = 140) {
-  if (typeof value !== 'string') return '';
-  const text = value.replace(/[\s\u0000-\u001f]+/g, ' ').trim();
-  if (/\b(?:password|api[_-]?key|secret|bearer|authorization|token)\s*[:= ]|(?:gh[pousr]_|github_pat_|sk-|xox[baprs]-)[\w-]{10,}|-----BEGIN .*KEY/i.test(text)) return '';
-  return text.slice(0, limit);
-}
-
-async function request(url: string, init: RequestInit = {}) {
-  const response = await fetch(url, { ...init, redirect: 'error', signal: AbortSignal.timeout(8000) });
-  if (!response.ok) throw new Error('Source unavailable');
-  return response.json();
-}
-
-function record(value: unknown): Record<string, unknown> {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid source response');
-  return value as Record<string, unknown>;
-}
-
-async function requestRecord(url: string, init?: RequestInit) {
-  return record(await request(url, init));
-}
-
-async function githubSignals(repo: string): Promise<Signal[]> {
-  // Public repository only. Do not inherit the server's personal GitHub CLI login.
-  const base = 'https://api.github.com/repos/' + repo;
-  const issues = await request(base + '/issues?state=open&sort=updated&per_page=20');
-  if (!Array.isArray(issues)) throw new Error('GitHub unavailable');
-  const result: Signal[] = [];
-  for (const item of issues) {
-    if (!Number.isSafeInteger(item.number)) continue;
-    const type = item.pull_request ? 'pull' : 'issues';
-    result.push({ label: `${repo} ${type} #${item.number} ${clean(item.title)} · ${item.comments} comments · ${item.updated_at}`,
-      link: `https://github.com/${repo}/${type}/${item.number}` });
-  }
-  return result;
-}
-
-async function githubChecks(repo: string): Promise<Signal[]> {
-  const payload = await requestRecord('https://api.github.com/repos/' + repo + '/actions/runs?per_page=15');
-  if (!Array.isArray(payload.workflow_runs)) throw new Error('Checks unavailable');
-  return payload.workflow_runs.filter((run: { conclusion: string }) => run.conclusion === 'failure')
-    .slice(0, 5).map((run: { id: number; name: string; head_branch: string; created_at: string }) => ({
-      label: `Failed CI · ${clean(run.name)} · ${clean(run.head_branch)} · ${run.created_at}`,
-      link: 'https://github.com/' + repo + '/actions/runs/' + Number(run.id),
-    }));
-}
-
-async function pullSignals(repo: string, number: string): Promise<Signal[]> {
-  const base = 'https://api.github.com/repos/' + repo + '/pulls/' + number;
-  const pr = await requestRecord(base);
-  if (pr.number !== Number(number)) throw new Error('Pull request unavailable');
-  const link = 'https://github.com/' + repo + '/pull/' + number;
-  const result = [{
-    label: `${repo} #${number} · ${clean(pr.title)} · ${pr.merged ? 'merged' : pr.state} · draft ${!!pr.draft} · ` +
-      `${Array.isArray(pr.requested_reviewers) ? pr.requested_reviewers.length : 0} pending reviewers · ${pr.review_comments} review comments · ` +
-      `${pr.comments} comments · updated ${pr.updated_at}`,
-    link,
-  }];
-  if (pr.state !== 'open') return result;
-  const reviews = await request(base + '/reviews?per_page=30');
-  if (Array.isArray(reviews) && reviews.length) {
-    result[0].label += ' · recent reviews ' + reviews.slice(-5)
-      .map((review) => clean(review.state, 24) + ' ' + review.submitted_at).join(', ');
-  }
-  return result;
-}
-
-async function slackSignals(): Promise<Signal[]> {
-  const result = await requestRecord('https://slack.com/api/search.messages?query=mentions%3Ame%20after%3A' +
-    new Date(Date.now() - 7 * day).toISOString().slice(0, 10) + '&sort=timestamp&count=10',
-  { headers: { Authorization: 'Bearer ' + process.env.CLOUDCLI_LOOK_SLACK_TOKEN } });
-  const matches = record(result.messages).matches;
-  if (result.ok !== true || !Array.isArray(matches)) throw new Error('Slack unavailable');
-  return matches.map((row: { text: string; permalink: string }) => ({
-    label: 'Slack mention · ' + clean(row.text),
-    link: /^https:\/\/[\w-]+\.slack\.com\/archives\/\w+\/p\d+/.test(row.permalink) ? row.permalink.split('?')[0] : undefined,
-  }));
-}
-
-async function linearSignals(): Promise<Signal[]> {
-  const result = await requestRecord('https://api.linear.app/graphql', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Authorization: process.env.CLOUDCLI_LOOK_LINEAR_KEY! },
-    body: JSON.stringify({ query: '{ viewer { assignedIssues(first: 15, filter: { state: { type: { nin: ["completed", "canceled"] } } }) { nodes { identifier title state { name } dueDate url } } } }' }),
-  });
-  const rows = record(record(record(result.data).viewer).assignedIssues).nodes;
-  if (!Array.isArray(rows) || (Array.isArray(result.errors) && result.errors.length)) throw new Error('Linear unavailable');
-  return rows.map((row: { identifier: string; title: string; state: { name: string }; dueDate: string; url: string }) => ({
-    label: `Linear ${clean(row.identifier)} · ${clean(row.title)} · ${clean(row.state.name)} · due ${row.dueDate ?? 'unset'}`,
-    link: /^https:\/\/linear\.app\/[\w-]+\/issue\//.test(row.url) ? row.url.split('?')[0] : undefined,
-  }));
+  return row ? JSON.parse(row.options) : { sessions: false };
 }
 
 async function gather(user: number, bot: string, rule: string, projectIds: string[], now: number) {
   const config = options(rule);
-  const available = connections(user);
   const sources: Signal[] = [];
-  const errors: string[] = [];
   if (config.sessions) {
     const db = getConnection();
     const workers = db.prepare('SELECT worker_session AS id FROM bot_automations WHERE bot_id = ? AND worker_session IS NOT NULL')
@@ -174,20 +81,12 @@ async function gather(user: number, bot: string, rule: string, projectIds: strin
       if (sources.length >= 20) break;
     }
   }
-  const tasks: Array<[string, () => Promise<Signal[]>]> = [];
-  if (config.github) {
-    const [repo, number] = config.github.split('#');
-    tasks.push(['GitHub', () => number ? pullSignals(repo, number) : githubSignals(repo)],
-      ['GitHub CI', () => githubChecks(repo)]);
-  }
-  if (config.slack) tasks.push(['Slack', async () => available.slack ? slackSignals() : Promise.reject()]);
-  if (config.linear) tasks.push(['Linear', async () => available.linear ? linearSignals() : Promise.reject()]);
-  const results = await Promise.allSettled(tasks.map(([, read]) => read()));
-  results.forEach((result, i) => {
-    if (result.status === 'fulfilled') sources.push(...result.value);
-    else errors.push(tasks[i][0]);
-  });
-  return { sources, errors };
+  // Local rules never load the HTTP readers or consult connector credentials.
+  if (!config.github && !config.slack && !config.linear) return { sources, errors: [] };
+  const { readExternalSignals } = await import('./bot-look-external.service.js');
+  const available = config.slack || config.linear ? connections(user) : { slack: false, linear: false };
+  const external = await readExternalSignals(config, available);
+  return { sources: sources.concat(external.sources), errors: external.errors };
 }
 
 function entries(bot: string, now: number) {
@@ -254,5 +153,5 @@ function publish(bot: string, cards: Card[], now: number) {
   return added;
 }
 
-/** Look Around uses fixed read-only sources, and stores only user-visible proposals and their decisions. */
+/** The bot dispatcher uses Look Around to collect read-only observations and manage suggestion decisions. */
 export const botLook = { settings, hours, options, connections, gather, history, pending, resolve, parse, publish };

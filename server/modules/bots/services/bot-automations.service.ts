@@ -96,8 +96,9 @@ function list(user: number, bot: string) {
     if (rule.workerSession) rule.workerStatus = statuses.get(rule.workerSession);
   }
   const look = (rules as { id: string; kind: string }[]).find((rule) => rule.kind === 'look');
-  return { rules, notices, projects, approvals, suggestions: botLook.pending(bot),
-    connections: botLook.connections(user), sources: look ? botLook.options(look.id) : null };
+  const sources = look ? botLook.options(look.id) : null;
+  return { rules, notices, projects, approvals, suggestions: botLook.pending(bot), sources,
+    ...(sources?.slack || sources?.linear ? { connections: botLook.connections(user) } : {}) };
 }
 
 function decide(user: number, bot: string, id: string, action: string) {

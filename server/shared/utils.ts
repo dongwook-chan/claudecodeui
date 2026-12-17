@@ -2052,3 +2052,17 @@ export function stripAntigravityTags(content: string): string {
     .replace(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/g, '$1')
     .trim();
 }
+
+// ---------------------------
+//----------------- BOT LOOK AROUND ------------
+/**
+ * The bot dispatcher and its optional source readers use this for untrusted
+ * labels and suggestion text. Discard likely credentials before truncating,
+ * collapse control characters and bound the result for the prompt or card.
+ */
+export function cleanBotLookText(value: unknown, limit = 140) {
+  if (typeof value !== 'string') return '';
+  const text = value.replace(/[\s\u0000-\u001f]+/g, ' ').trim();
+  if (/\b(?:password|api[_-]?key|secret|bearer|authorization|token)\s*[:= ]|(?:gh[pousr]_|github_pat_|sk-|xox[baprs]-)[\w-]{10,}|-----BEGIN .*KEY/i.test(text)) return '';
+  return text.slice(0, limit);
+}
