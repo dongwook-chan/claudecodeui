@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 
-import { closeConnection } from '@/modules/database/connection.js';
+import { closeConnection, getConnection } from '@/modules/database/connection.js';
 import { initializeDatabase } from '@/modules/database/init-db.js';
 import { sessionsDb } from '@/modules/database/repositories/sessions.db.js';
 
@@ -105,5 +105,25 @@ test('legacy provider-keyed rows stay resolvable through both lookups', async ()
 
     assert.equal(sessionsDb.getSessionById('legacy-1')?.provider, 'opencode');
     assert.equal(sessionsDb.getSessionByProviderSessionId('legacy-1')?.session_id, 'legacy-1');
+  });
+});
+
+test('only legacy rows acquire a native id on migration, including session_names imports', async () => {
+  await withIsolatedDatabase(async () => {
+    const db = getConnection();
+    db.exec(`
+      DROP INDEX idx_sessions_provider_session_id;
+      ALTER TABLE sessions DROP COLUMN provider_session_id;
+      INSERT INTO sessions (session_id, provider) VALUES ('legacy', 'codex');
+      CREATE TABLE session_names (session_id, provider, custom_name, created_at, updated_at);
+      INSERT INTO session_names VALUES ('import', 'claude', 'Original', NULL, NULL);
+    `);
+    await initializeDatabase();
+    sessionsDb.createAppSession('fresh', 'claude', '/workspace/demo');
+    closeConnection();
+    await initializeDatabase();
+    assert.equal(sessionsDb.getSessionById('legacy')?.provider_session_id, 'legacy');
+    assert.equal(sessionsDb.getSessionById('import')?.provider_session_id, 'import');
+    assert.equal(sessionsDb.getSessionById('fresh')?.provider_session_id, null);
   });
 });

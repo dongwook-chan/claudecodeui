@@ -256,7 +256,7 @@ export function BotList({ selectedPath, search = '', projects = [], onOpen }: Bo
                   <div className="space-y-1">
                     <BotModelPicker key={draft.provider} provider={draft.provider} model={draft.model} effort={draft.effort}
                       onChange={(choice) => setDraft({ ...draft, ...choice })} />
-                    <p className="text-xs text-muted-foreground">{t('defaultsHint')}</p>
+                    <p className="text-xs text-muted-foreground">{t('defaultsHint')} {draft.id && t('agentHint')}</p>
                   </div>
                   <label className="block space-y-1 text-sm font-medium">
                     <span>{t('role')}</span>

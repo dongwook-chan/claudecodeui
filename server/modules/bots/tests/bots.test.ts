@@ -148,6 +148,167 @@ test('bot homes survive restarts and fresh chats without overwriting edits or de
     assert.equal(run.mock.callCount(), 2);
   });
 
+  await t.test('Home agent changes are reviewed, atomic and preserve original chat and automation targets', async t => {
+    const { providerRuntimeService, sessionsService } = await import('@/modules/providers/index.js');
+    const { chatRunRegistry, runDetachedChatTurn } = await import('@/modules/websocket/index.js');
+    const { scheduledMessagesDb } = await import('@/modules/database/index.js');
+    const { botAutomations } = await import('../services/bot-automations.service.js');
+    t.after(() => chatRunRegistry.clearAll());
+    const activity = t.mock.method(sessionsService, 'getExternalSessionActivity', async () => null);
+    t.mock.method(providerModelsService, 'getProviderModels', async (provider: string) => ({
+      DEFAULT: provider, OPTIONS: [{ value: provider, label: provider, effort: { values: [{ value: 'high' }] } }],
+    }));
+    const sends: unknown[] = [];
+    t.mock.method(providerRuntimeService, 'run', async (...args: Parameters<typeof providerRuntimeService.run>) => {
+      const [agent, text, options, writer] = args;
+      sends.push([agent, text, options.sessionId, options.model, options.effort]);
+      if (text === 'Hello') writer.setSessionId?.('new-thread');
+      writer.send({ kind: 'text', role: 'assistant', content: 'Done', responsePhase: 'final_answer' });
+      writer.send({ kind: 'complete', exitCode: 0 });
+    });
+    type Summary = BotResponse & { provider: string; homePath: string; mentionRevision: string };
+    const project = projectsDb.createProjectPath(path.join(root, 'linked')).project!;
+    const target = await call<Summary>('POST', '', { ...profile, model: 'codex', projectIds: [project.project_id] }, 201);
+    const url = '/' + target.id;
+    const endpoint = url + '/chat/agent';
+    const review = () => call<{ revision: string; enabled: number; requiresSideQuestions: boolean }>('GET', endpoint);
+    const chats = () => call<Array<{ sessionId: string; home: boolean }>>('GET', url + '/chats');
+    const request = async () => ({
+      provider: 'claude', model: 'claude', effort: 'high', revision: (await review()).revision,
+      sessionId: target.sessionId, confirmed: true,
+    });
+    const settings = await call('GET', url);
+    const stale = await request();
+    sessionsDb.assignProviderSessionId(target.sessionId, 'original-thread');
+    const history = path.join(root, 'original.jsonl');
+    const transcript = JSON.stringify({ role: 'user', content: 'Original message' });
+    await writeFile(history, transcript);
+    sessionsDb.createSession('original-thread', 'codex', target.homePath, undefined, undefined, undefined, history);
+    const files = () => Promise.all(['SOUL.md', 'MEMORY.md', 'AGENTS.md', 'CLAUDE.md']
+      .map(name => readFile(path.join(target.homePath, name), 'utf8')));
+    const before = await files();
+    const side = await call('POST', url + '/chats', { provider: 'cursor', title: 'Separate', model: 'cursor' }, 201);
+    const separate = sessionsDb.getSessionById(side.sessionId);
+    const explicit = scheduledMessagesDb.create({
+      userId: owner, sessionId: side.sessionId, content: 'Explicit', options: {}, scheduledFor: new Date(Date.now() + 60000),
+    });
+    await call('GET', endpoint, undefined, 404, owner + 1);
+    await call('PUT', endpoint, stale, 404, owner + 1);
+    await call('PUT', endpoint, stale, 409);
+    const staleModel = await request();
+    sessionsDb.setSessionEffort(target.sessionId, 'high');
+    await call('PUT', endpoint, staleModel, 409);
+    sessionsDb.setSessionEffort(target.sessionId, 'default');
+    const earlier = await request();
+    await call('PUT', endpoint, { ...earlier, sessionId: side.sessionId }, 409);
+    for (const extra of [{ confirmed: false }, { provider: 'unknown' }, { model: 'codex' }, { effort: 'wrong' },
+      { model: '' }, { revision: 'bad' }, { providerSessionId: 'original-thread' }, { model: 42 }]) {
+      await call('PUT', endpoint, { ...earlier, ...extra }, 400);
+    }
+    const same = await call('PUT', endpoint, { ...earlier, provider: 'codex', model: 'codex', effort: 'default' });
+    assert.equal(same.sessionId, target.sessionId);
+    const rules = url + '/automations';
+    const add = (prompt: string) => call<{ rules: { id: string; nextAt: number }[] }>('POST', rules,
+      { kind: 'interval', prompt, minutes: 5 }, 201);
+    const paused = (await add('Paused')).rules[0];
+    await call('PUT', rules + '/' + paused.id, { action: 'pause' });
+    const due = (await add('Scheduled')).rules[0];
+    await call('PUT', endpoint, earlier, 409);
+    const runtime = providerRuntimeService;
+    await botAutomations.tick(runtime, due.nextAt);
+    assert.deepEqual(sends, [['codex', 'Scheduled', target.sessionId, 'codex', 'default']]);
+    sends.length = 0;
+    const snapshot = await call('GET', rules);
+    const original = sessionsDb.getSessionById(target.sessionId);
+    const body = await request();
+    assert.equal((await review()).enabled, 1);
+    // A concurrent settings edit can finish during the asynchronous lookup.
+    const memoryPath = path.join(target.homePath, 'MEMORY.md');
+    activity.mock.mockImplementationOnce(async () => {
+      await writeFile(memoryPath, 'Edited');
+      return null;
+    });
+    await call('PUT', endpoint, body, 409);
+    await writeFile(memoryPath, profile.memory);
+    activity.mock.mockImplementationOnce(async () => ({
+      sessionId: target.sessionId, provider: 'codex', startedAt: 1, lastSeq: 0, queued: true,
+    } as const));
+    await call('PUT', endpoint, body, 409);
+    const pending = t.mock.method(runtime, 'getPendingApprovalsForSession', () => [{}]);
+    await call('PUT', endpoint, body, 409);
+    pending.mock.restore();
+    const run = chatRunRegistry.startRun({ appSessionId: target.sessionId, provider: 'codex',
+      providerSessionId: 'original-thread', connection: null, userId: owner });
+    assert.ok(run);
+    await call('PUT', endpoint, body, 409);
+    assert.equal(chatRunRegistry.getRun(target.sessionId), run);
+    chatRunRegistry.completeRunIfCurrent(run, { exitCode: 0 });
+    const db = getConnection();
+    db.prepare("INSERT INTO bot_automation_runs (rule_id, run_id, started_at, session_id) VALUES (?, 'claim', 1, ?)")
+      .run(due.id, target.sessionId);
+    await call('PUT', endpoint, body, 409);
+    assert.ok(db.prepare("SELECT 1 FROM bot_automation_runs WHERE run_id = 'claim'").get());
+    db.exec("DELETE FROM bot_automation_runs WHERE run_id = 'claim'");
+
+    // Fail the last write, after defaults and the new session have been inserted.
+    db.exec("CREATE TEMP TRIGGER fail_switch BEFORE UPDATE OF provider ON bots BEGIN SELECT RAISE(ABORT, 'test'); END");
+    await call('PUT', endpoint, body, 500);
+    db.exec('DROP TRIGGER fail_switch');
+    assert.deepEqual(await call('GET', url), settings);
+    assert.equal((await chats()).length, 2);
+    const responses = await Promise.all([1, 2].map(() => localFetch(base + endpoint, {
+      method: 'PUT', body: JSON.stringify(body), headers: { 'content-type': 'application/json', 'x-user': String(owner) },
+    })));
+    assert.deepEqual(responses.map(r => r.status).sort(), [200, 409]);
+    const { data: next } = await responses.find(r => r.ok)!.json() as { data: Summary };
+    assert.equal(next.id, target.id);
+    assert.equal(next.homePath, target.homePath);
+    assert.notEqual(next.sessionId, target.sessionId);
+    assert.notEqual(next.mentionRevision, target.mentionRevision);
+    await call('POST', url + '/mentions', {
+      requestId: 'e'.repeat(32), revision: target.mentionRevision, content: 'Old mention',
+    }, 409);
+    await call('PUT', endpoint, body, 409);
+    await call('PUT', url, settings, 409);
+    assert.deepEqual(sends, []);
+    closeConnection();
+    await initializeDatabase();
+    assert.deepEqual(await call('POST', url + '/chat'), next);
+    assert.deepEqual(await call('GET', rules), snapshot);
+    assert.deepEqual(scheduledMessagesDb.listForSession(owner, side.sessionId), [explicit]);
+    assert.deepEqual(await files(), before);
+    assert.deepEqual((await call('GET', url)).projectIds, [project.project_id]);
+    const all = await chats();
+    assert.equal(all.length, 3);
+    assert.deepEqual(all.filter(c => c.home).map(c => c.sessionId), [next.sessionId]);
+    assert.ok(all.some(c => c.sessionId === target.sessionId));
+    assert.deepEqual(sessionsDb.getSessionById(target.sessionId), original);
+    assert.deepEqual(sessionsDb.getSessionById(side.sessionId), separate);
+    assert.equal(sessionsService.resolveProviderSessionId(target.sessionId), 'original-thread');
+    assert.equal(sessionsService.resolveProviderSessionId(next.sessionId), null);
+    const later = await call('POST', url + '/chats', { title: 'Later', provider: next.provider }, 201);
+    for (const session of [next, later]) {
+      const row = sessionsDb.getSessionById(session.sessionId)!;
+      assert.deepEqual([row.provider, row.model, row.effort, row.jsonl_path], ['claude', 'claude', 'high', null]);
+    }
+    await runDetachedChatTurn({ userId: owner, sessionId: next.sessionId, content: 'Hello', options: {
+      model: 'claude', effort: 'high',
+    } }, { runtime });
+    assert.equal(sessionsService.resolveProviderSessionId(next.sessionId), 'new-thread');
+    assert.equal(sessionsService.resolveProviderSessionId(target.sessionId), 'original-thread');
+    assert.equal(await readFile(sessionsDb.getSessionById(target.sessionId)!.jsonl_path!, 'utf8'), transcript);
+    await botAutomations.tick(runtime, due.nextAt + 300000);
+    await botAutomations.tick(runtime, due.nextAt + 300000);
+    assert.deepEqual(sends, [
+      ['claude', 'Hello', next.sessionId, 'claude', 'high'],
+      ['claude', 'Scheduled', next.sessionId, 'claude', 'high'],
+    ]);
+    await call('POST', rules, { kind: 'memory', prompt: '', days: [1], time: '03:00', zone: 'Asia/Seoul' }, 201);
+    assert.equal((await review()).requiresSideQuestions, true);
+    await call('PUT', endpoint, { ...await request(), sessionId: next.sessionId, provider: 'cursor', model: 'cursor' }, 409);
+    await call('DELETE', url);
+  });
+
   const bot = await call('POST', '', { ...profile, model, effort: 'high' }, 201);
   assert.equal(sessionsDb.getSessionById(bot.sessionId)?.model, model);
   assert.equal(sessionsDb.getSessionById(bot.sessionId)?.effort, 'high');

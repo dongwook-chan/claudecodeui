@@ -67,8 +67,9 @@ const migrateLegacySessionNames = (db: Database): void => {
   if (hasSessionsTable) {
     console.log('Running migration: Merging session_names into sessions');
     db.exec(`
-      INSERT INTO sessions (session_id, provider, custom_name, created_at, updated_at)
+      INSERT INTO sessions (session_id, provider_session_id, provider, custom_name, created_at, updated_at)
       SELECT
+        session_id,
         session_id,
         COALESCE(provider, 'claude'),
         custom_name,
@@ -403,12 +404,13 @@ const addProviderSessionIdMapping = (db: Database): void => {
   const sessionsTableInfo = getTableInfo(db, 'sessions');
   const columnNames = sessionsTableInfo.map((column) => column.name);
 
-  addColumnToTableIfNotExists(db, 'sessions', columnNames, 'provider_session_id', 'TEXT');
-  db.exec(`
-    UPDATE sessions
-    SET provider_session_id = session_id
-    WHERE provider_session_id IS NULL
-  `);
+  // Once the mapping exists, NULL means an app session is waiting for its first
+  // native turn. Restarting must not turn its app id into a resume request.
+  if (columnNames.includes('provider_session_id')) return;
+  db.transaction(() => {
+    addColumnToTableIfNotExists(db, 'sessions', columnNames, 'provider_session_id', 'TEXT');
+    db.exec('UPDATE sessions SET provider_session_id = session_id');
+  })();
 };
 
 /**
@@ -646,8 +648,8 @@ export const runMigrations = (db: Database) => {
 
     migrateLegacyWorkspaceTableIntoProjects(db);
     rebuildSessionsTableWithProjectSchema(db);
-    migrateLegacySessionNames(db);
     addProviderSessionIdMapping(db);
+    migrateLegacySessionNames(db);
     addSessionModelColumn(db);
     addSessionEffortColumn(db);
     addSessionPermissionModeColumn(db);

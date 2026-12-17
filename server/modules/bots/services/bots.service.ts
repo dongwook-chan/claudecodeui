@@ -4,7 +4,8 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { getConnection, projectsDb, sessionsDb } from '@/modules/database/index.js';
-import { providerModelsService, sessionsService } from '@/modules/providers/index.js';
+import { providerModelsService, providerRuntimeService, sessionsService } from '@/modules/providers/index.js';
+import { chatRunRegistry } from '@/modules/websocket/index.js';
 import { AppError, type LLMProvider } from '@/shared/index.js';
 
 type Bot = { id: string; name: string; provider: LLMProvider; sessionId: string | null };
@@ -114,15 +115,15 @@ function readProfile(bot: Bot) {
 }
 
 // Bind a selection to the exact bot, even when two bots have identical profiles.
-function mentionRevision(bot: Bot) {
+function targetRevision(bot: Bot, revision = readProfile(bot).profile.revision) {
   return createHash('sha256').update(JSON.stringify([
-    bot.id, bot.provider, bot.sessionId, readProfile(bot).profile.revision,
+    bot.id, bot.provider, bot.sessionId, revision,
   ])).digest('hex');
 }
 
 function summary(bot: Bot) {
   let revision: string | null = null;
-  try { revision = mentionRevision(bot); } catch {
+  try { revision = targetRevision(bot); } catch {
     // A damaged profile must not hide other bots or strand its settings.
   }
   return { ...bot, ...defaults(bot.id), homePath: path.join(root(), bot.id), mentionRevision: revision };
@@ -131,7 +132,7 @@ function summary(bot: Bot) {
 function mentionTarget(userId: number, id: string, revision: string) {
   const bot = find(userId, id);
   const project = projectsDb.getProjectPath(homeOf(bot));
-  if (!project || project.isArchived || mentionRevision(bot) !== revision) {
+  if (!project || project.isArchived || targetRevision(bot) !== revision) {
     throw new AppError('Bot changed. Select it again.', { statusCode: 409, code: 'BOT_CHANGED' });
   }
   return bot;
@@ -158,8 +159,49 @@ function newChat(bot: Bot, home: string): Bot {
   sessionsDb.createAppSession(sessionId, bot.provider, home, bot.name);
   const selection = defaults(bot.id);
   if (selection.model) providerModelsService.recordSessionSelection(bot.provider, sessionId, selection);
-  getConnection().prepare('UPDATE bots SET session_id = ? WHERE id = ?').run(sessionId, bot.id);
+  const result = getConnection().prepare('UPDATE bots SET session_id = ?, provider = ? WHERE id = ? AND session_id IS ?')
+    .run(sessionId, bot.provider, bot.id, bot.sessionId);
+  if (!result.changes) changed();
   return { ...bot, sessionId };
+}
+
+function changed(): never {
+  throw new AppError('Home Chat or settings changed. Review again.', { statusCode: 409, code: 'BOT_CHANGED' });
+}
+
+// The composer may have changed this session independently of the bot defaults.
+// Bind the review to both, and to the Home rules that will follow the switch.
+function homeAgent(bot: Bot) {
+  const project = projectsDb.getProjectPath(homeOf(bot));
+  const session = bot.sessionId && sessionsDb.getSessionById(bot.sessionId);
+  if (!project || project.isArchived || !session || session.isArchived ||
+    session.project_path !== project.project_path || session.provider !== bot.provider) changed();
+  const rules = getConnection().prepare(`SELECT id, kind, proactive, enabled FROM bot_automations
+    WHERE bot_id = ? AND kind <> 'worker' ORDER BY id`).all(bot.id) as
+    { kind: string; proactive: number; enabled: number }[];
+  const model = session.model ?? '';
+  const effort = session.effort ?? 'default';
+  const revision = createHash('sha256').update(JSON.stringify([
+    targetRevision(bot), session.provider_session_id, model, effort, rules,
+  ])).digest('hex');
+  return {
+    name: bot.name, provider: bot.provider, sessionId: session.session_id, model, effort, revision,
+    enabled: rules.filter(rule => rule.enabled).length,
+    requiresSideQuestions: rules.some(rule => rule.kind === 'memory' || rule.proactive),
+  };
+}
+
+function checkHomeIdle(id: string, sessionId: string, externalActivity: boolean) {
+  // Keep recovery claims and unresolved decisions attached to their original Home.
+  const db = getConnection();
+  if (externalActivity || chatRunRegistry.isProcessing(sessionId) || providerRuntimeService.hasBackgroundWork(sessionId) ||
+    providerRuntimeService.getPendingApprovalsForSession(sessionId).length ||
+    db.prepare(`SELECT 1 FROM bot_automations a LEFT JOIN bot_automation_runs r ON r.rule_id = a.id
+      WHERE a.bot_id = ? AND a.kind <> 'worker' AND (a.state = 'running' OR r.run_id IS NOT NULL)`).get(id) ||
+    db.prepare(`SELECT 1 FROM bot_notices WHERE bot_id = ? AND worker_session = ?
+      AND kind = 'decision' AND dismissed = 0`).get(id, sessionId)) {
+    throw new AppError('Finish the pending Home task first.', { statusCode: 409, code: 'BOT_HOME_BUSY' });
+  }
 }
 
 /** Bots routes use this service to manage profiles and ordinary provider-backed sessions. */
@@ -172,6 +214,45 @@ export const botsService = {
 
   details(userId: number, id: string) {
     return readProfile(find(userId, id)).profile;
+  },
+
+  // Settings forms expire when the provider changes, even if both use the default model.
+  settings(userId: number, id: string) {
+    const bot = find(userId, id);
+    const { profile } = readProfile(bot);
+    return { ...profile, revision: targetRevision(bot, profile.revision) };
+  },
+
+  homeAgent(userId: number, id: string) {
+    return homeAgent(find(userId, id));
+  },
+
+  async switchAgent(userId: number, id: string, sessionId: string, revision: string, provider: string, choice: Selection) {
+    const initial = find(userId, id);
+    if (initial.sessionId !== sessionId) changed();
+    const agent = checkedAgent(provider);
+    await validateSelection(agent, choice);
+    const activity = await sessionsService.getExternalSessionActivity(sessionId);
+    // Both lookups can yield. Serialize the check and every write after them.
+    return getConnection().transaction(() => {
+      const bot = find(userId, id);
+      const current = homeAgent(bot);
+      if (current.sessionId !== sessionId || current.revision !== revision) changed();
+      if (current.provider === agent && current.model === choice.model && current.effort === choice.effort) {
+        return summary(bot);
+      }
+      if (current.requiresSideQuestions && agent !== 'claude' && agent !== 'codex') {
+        throw new AppError('Memory or proactive checks require Claude or Codex.', {
+          statusCode: 409, code: 'BOT_AGENT_INCOMPATIBLE',
+        });
+      }
+      checkHomeIdle(id, sessionId, Boolean(activity));
+      setDefaults(id, choice);
+      const next = newChat({ ...bot, provider: agent }, homeOf(bot));
+      const result = summary(next);
+      if (!result.mentionRevision) unavailable();
+      return result;
+    }).immediate();
   },
 
   async create(userId: number, provider: string, profile: Profile) {
@@ -205,12 +286,12 @@ export const botsService = {
   },
 
   async update(userId: number, id: string, profile: Profile, revision: string) {
-    await validateSelection(find(userId, id).provider, profile.selection);
+    const initial = find(userId, id);
+    if (targetRevision(initial) !== revision) changed();
+    await validateSelection(initial.provider, profile.selection);
     const bot = find(userId, id);
     const { profile: current, instructions } = readProfile(bot);
-    if (current.revision !== revision) {
-      throw new AppError('Profile changed. Reopen settings before saving.', { statusCode: 409, code: 'BOT_CHANGED' });
-    }
+    if (targetRevision(bot, current.revision) !== revision) changed();
     const home = homeOf(bot);
     const updated = profile.projectIds === undefined || JSON.stringify(profile.projectIds) === JSON.stringify(current.projectIds)
       ? instructions : instructionsWithProjects(instructions, profile.projectIds);
@@ -267,6 +348,7 @@ export const botsService = {
     }
     return getConnection().transaction(() => {
       const bot = find(userId, id);
+      if (fresh && initial.sessionId !== bot.sessionId) changed();
       readProfile(bot);
       const home = homeOf(bot);
       const session = bot.sessionId && sessionsDb.getSessionById(bot.sessionId);

@@ -92,7 +92,7 @@ botsRoutes.post('/:id/suggestions/:suggestion', asyncHandler(async (req, res) =>
 }));
 
 botsRoutes.get('/:id', asyncHandler(async (req, res) => {
-  res.json(createApiSuccessResponse(botsService.details(owner(req), String(req.params.id))));
+  res.json(createApiSuccessResponse(botsService.settings(owner(req), String(req.params.id))));
 }));
 
 botsRoutes.post('/', asyncHandler(async (req, res) => {
@@ -131,6 +131,23 @@ botsRoutes.post('/:id/chats', asyncHandler(async (req, res) => {
     owner(req), String(req.params.id), field(req, 'provider', 32), field(req, 'title', 128).trim(), selection(req),
   );
   res.status(201).json(createApiSuccessResponse({ sessionId }));
+}));
+
+botsRoutes.get('/:id/chat/agent', asyncHandler(async (req, res) => {
+  res.json(createApiSuccessResponse(botsService.homeAgent(owner(req), String(req.params.id))));
+}));
+
+botsRoutes.put('/:id/chat/agent', asyncHandler(async (req, res) => {
+  const user = owner(req);
+  const revision = field(req, 'revision', 64);
+  const choice = selection(req);
+  if (!choice || req.body.confirmed !== true || !/^[a-f0-9]{64}$/.test(revision) ||
+    Object.keys(req.body).some(key => !['sessionId', 'revision', 'provider', 'model', 'effort', 'confirmed'].includes(key))) {
+    throw new AppError('Review the Home Chat change first.', { statusCode: 400, code: 'INVALID_HOME_CHANGE' });
+  }
+  const bot = await botsService.switchAgent(user, String(req.params.id), field(req, 'sessionId', 128),
+    revision, field(req, 'provider', 32), choice);
+  res.json(createApiSuccessResponse(bot));
 }));
 
 botsRoutes.post('/:id/chat', asyncHandler(async (req, res) => {

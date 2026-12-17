@@ -1,4 +1,4 @@
-import type { BotTrigger } from '@/shared/types';
+import type { BotModelChoice, BotTrigger, LLMProvider } from '@/shared/types';
 import {
   expireAuthSession,
   getStoredAuthToken,
@@ -335,6 +335,10 @@ export const api = {
       get(`/api/bots/${encodeURIComponent(id)}/mentions/${encodeURIComponent(requestId)}`),
     startSideChat: (id: string, provider: string, title: string, selection?: { model: string; effort: string }) =>
       post(`/api/bots/${encodeURIComponent(id)}/chats`, { provider, title, ...selection }),
+    homeAgent: (id: string) => get(`/api/bots/${encodeURIComponent(id)}/chat/agent`),
+    switchAgent: (id: string, body: BotModelChoice & {
+      provider: LLMProvider; sessionId: string; revision: string; confirmed: true;
+    }) => put(`/api/bots/${encodeURIComponent(id)}/chat/agent`, body),
     chat: (id: string, fresh: boolean) => post(`/api/bots/${encodeURIComponent(id)}/chat`, { fresh }),
     remove: (id: string) => del(`/api/bots/${encodeURIComponent(id)}`),
   },
