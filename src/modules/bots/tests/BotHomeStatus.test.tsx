@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 
-import { act, fireEvent, render, screen, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, test, vi } from 'vitest';
 
 import { BotCatalogProvider, BotChatTabs } from '@/modules/bots';
@@ -12,7 +12,7 @@ vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: translate }) }));
 
 const bot = { id: 'a', name: 'QA', homePath: '/a', sessionId: 'home-a', provider: 'codex' };
 const other = { ...bot, id: 'b', homePath: '/b', sessionId: 'home-b' };
-const empty = { projects: [], approvals: [], notices: [], rules: [] };
+const empty = { projects: [], approvals: [], notices: [], rules: [], suggestions: [] };
 const ok = (data: unknown) => Response.json({ success: true, data });
 const open = vi.fn();
 
@@ -67,6 +67,101 @@ const notice = (id: string, kind: string, dismissed = 0) => ({
 const region = () => within(screen.getByRole('region', { name: 'homeStatus.title' }));
 const toggle = () => region().getByRole('button', { name: /homeStatus.title/ });
 const rows = () => region().getAllByRole('button').slice(2);
+
+const memory = (id: string) => ({
+  ...notice(id, 'memory'), workerSession: null, workerTitle: null, reviewable: 1, applied: 0,
+});
+
+test('a newer Look Around notice leaves the pending memory review visible and opens its existing card', async () => {
+  const look = { ...memory('look'), kind: 'look', reviewable: 0, createdAt: 6 };
+  const data = { ...empty, notices: [look, memory('note')] };
+  vi.mocked(api.bots.activity).mockImplementation(async () => ok([{ botId: 'a', unread: 2, approvals: 0 }]));
+  vi.mocked(api.bots.automations).mockImplementation(async () => ok(data));
+  const review = vi.spyOn(api.bots, 'reviewMemory').mockImplementation(async () => ok(data));
+  const dismiss = vi.spyOn(api.bots, 'dismiss').mockImplementation(async () => ok(data));
+  const mounted = render(view());
+  const banner = within(await screen.findByRole('status'));
+  assert.ok(banner.getByText(/message-look/));
+  assert.ok(banner.getByRole('button', { name: 'reply' }));
+  assert.match(toggle().textContent!, /homeStatus.memoryReview · message-note/);
+  fireEvent.click(toggle());
+  assert.equal(rows().length, 1);
+  fireEvent.click(rows()[0]);
+  const dialog = within(await screen.findByRole('dialog'));
+  const card = dialog.getByText('message-note').closest('article')!;
+  assert.ok(within(card).getByRole('button', { name: 'apply' }));
+  await waitFor(() => assert.ok(document.activeElement === card));
+  assert.deepEqual([review.mock.calls, dismiss.mock.calls, open.mock.calls], [[], [], []]);
+  fireEvent.click(dialog.getByRole('button', { name: 'close' }));
+  fireEvent.click(toggle());
+  assert.equal(toggle().getAttribute('aria-expanded'), 'false');
+  mounted.rerender(view('side'));
+  assert.equal(screen.queryByRole('region'), null);
+  assert.equal(screen.queryByText(/message-note|message-look/), null);
+});
+
+test('each pending memory appears once after decisions and approvals and before worker replies and the next run', async () => {
+  const notices = [
+    memory('first'), memory('second'), notice('question', 'decision'), notice('done', 'worker'),
+    { ...memory('read'), dismissed: 1 }, { ...memory('applied'), applied: 1 },
+    { ...memory('unavailable'), reviewable: 0 }, { ...memory('failure'), kind: 'failure' },
+  ];
+  const rules = [worker('done', 'sent'),
+    { id: 'r', kind: 'interval', prompt: 'Scheduled', enabled: 1, state: 'waiting', nextAt: Date.now() + 60000 }];
+  vi.mocked(api.bots.activity).mockImplementation(async () => ok([{ botId: 'a', unread: 7, approvals: 1 }]));
+  vi.mocked(api.bots.automations).mockImplementation(async () => ok({
+    ...empty, notices, rules, approvals: [{ sessionId: 's-permission', title: 'Permission' }],
+  }));
+  render(view());
+  await screen.findByText(/message-question/);
+  fireEvent.click(toggle());
+  assert.deepEqual(rows().map(row => row.textContent?.split(' · ')[0]), [
+    'automation.decision', 'workerStatus.approval', 'homeStatus.memoryReview', 'homeStatus.memoryReview',
+    'automation.finished', 'automation.next',
+  ]);
+  assert.deepEqual(rows().slice(2, 4).map(row => row.textContent?.split(' · ')[1]), ['message-first', 'message-second']);
+  assert.equal(screen.getAllByText(/message-first/).length, 1);
+  fireEvent.click(rows()[4]);
+  assert.deepEqual(open.mock.calls, [['s-done']]);
+  fireEvent.click(rows()[3]);
+  const card = within(await screen.findByRole('dialog')).getByText('message-second').closest('article');
+  await waitFor(() => assert.ok(document.activeElement === card));
+});
+
+test('explicit apply, undo and dismiss responses remove reviews without hiding the upcoming run', async () => {
+  const notices = [memory('one'), memory('two')];
+  const rules = [{ id: 'r', kind: 'once', enabled: 1, state: 'waiting', nextAt: Date.now() + 60000 }];
+  const response = () => ok({ ...empty, notices, rules });
+  vi.mocked(api.bots.automations).mockImplementation(async () => response());
+  const review = vi.spyOn(api.bots, 'reviewMemory').mockImplementation(async (_, id, action) => {
+    const applied = Number(action === 'apply');
+    Object.assign(notices.find(item => item.id === id)!, { dismissed: 1, applied, reviewable: applied });
+    return response();
+  });
+  const dismiss = vi.spyOn(api.bots, 'dismiss').mockImplementation(async (_, id) => {
+    notices.find(item => item.id === id)!.dismissed = 1;
+    return response();
+  });
+  render(view());
+  await screen.findByText(/homeStatus.memoryReview · message-one/);
+  fireEvent.click(toggle());
+  fireEvent.click(rows()[0]);
+  const dialog = within(await screen.findByRole('dialog'));
+  const action = (id: string, name: string) =>
+    within(dialog.getByText('message-' + id).closest('article')!).getByRole('button', { name });
+  fireEvent.click(action('one', 'apply'));
+  await dialog.findByRole('button', { name: 'undo' });
+  assert.equal(rows().length, 2);
+  assert.match(rows()[0].textContent!, /message-two/);
+  fireEvent.click(action('one', 'undo'));
+  await waitFor(() => assert.ok(!dialog.queryByRole('button', { name: 'undo' })));
+  assert.equal(rows().length, 2);
+  fireEvent.click(action('two', 'dismiss'));
+  await waitFor(() => assert.equal(rows().length, 1));
+  assert.ok(region().getByText('automation.next'));
+  assert.deepEqual(review.mock.calls, [['a', 'notice-one', 'apply'], ['a', 'notice-one', 'undo']]);
+  assert.deepEqual(dismiss.mock.calls, [['a', 'notice-two']]);
+});
 
 test('requests lead, current activity wins over dispatch failures and only the linked session opens', async () => {
   const rules = [

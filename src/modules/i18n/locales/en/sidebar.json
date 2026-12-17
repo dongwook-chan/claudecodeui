@@ -43,6 +43,7 @@
       "failed": "Could not load activity",
       "unknown": "Status unknown",
       "empty": "No current tasks or upcoming runs",
+      "memoryReview": "Memory proposal awaiting review",
       "queued": "Waiting to retry",
       "refresh": "Refresh activity"
     },

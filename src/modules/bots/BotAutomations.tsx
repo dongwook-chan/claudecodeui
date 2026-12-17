@@ -28,6 +28,10 @@ function describeSchedule(value: string) {
 
 const format = (time: number) => new Date(time).toLocaleString();
 
+function needsMemoryReview(notice: BotActivity['notices'][number]) {
+  return notice.kind === 'memory' && notice.reviewable === 1 && notice.applied === 0 && notice.dismissed === 0;
+}
+
 /** Bot chat controls, including a compact Home Chat inbox for unsolicited messages. */
 export function BotAutomations({ bot, home, onOpen, activeSessions, queuedSessions }: Props) {
   const { t } = useTranslation('sidebar', { keyPrefix: 'bots.automation' });
@@ -35,8 +39,11 @@ export function BotAutomations({ bot, home, onOpen, activeSessions, queuedSessio
   const { activity, activityAt, refreshActivity } = useBotCatalog();
   const { insertComposerText } = usePaletteOps();
   const unread = activity.find((item) => item.botId === bot.id);
-  // The same dialog manages schedules from any chat belonging to this bot.
-  const [open, setOpen] = useState(false);
+  // A Home review opens the same dialog at the selected proposal, even below newer notices.
+  const [dialog, setDialog] = useState<{ reviewId?: string } | null>(null);
+  const open = dialog !== null;
+  const setOpen = useCallback((show: boolean, reviewId?: string) => setDialog(show ? { reviewId } : null), []);
+  const reviewCard = useRef<HTMLElement>(null);
   // Only fetch full notices for the open bot.
   const [snapshot, setSnapshot] = useState<{ data: BotActivity; at: number; signal: string }>();
   const data = snapshot?.data;
@@ -62,8 +69,8 @@ export function BotAutomations({ bot, home, onOpen, activeSessions, queuedSessio
     return current ? workerStatus(current) : t(item.kind);
   }
   const notices = data?.notices.filter((notice) => notice.kind !== 'decision') ?? [];
-  // The Home strip already links worker updates. Keep the full history in the dialog.
-  const latest = notices.find(notice => !notice.dismissed && !notice.workerSession);
+  // Home already lists worker updates and pending memory reviews. Keep other notices in the banner.
+  const latest = notices.find(notice => !notice.dismissed && !notice.workerSession && !needsMemoryReview(notice));
   const supported = ['claude', 'codex'].includes(bot.provider);
 
   // Activity may omit a bot with scheduled work and zero unread items. Reuse the
@@ -154,8 +161,9 @@ export function BotAutomations({ bot, home, onOpen, activeSessions, queuedSessio
       </Button>
       {home && bot.sessionId && (
         <BotHomeStatus now={now} homeId={bot.sessionId} data={current ? data : undefined} summary={unread}
+          memoryReviews={notices.filter(needsMemoryReview)}
           activeSessions={activeSessions} queuedSessions={queuedSessions} failed={loadFailed}
-          onRefresh={load} onOpen={onOpen} onManage={() => setOpen(true)} />
+          onRefresh={load} onOpen={onOpen} onManage={reviewId => setOpen(true, reviewId)} />
       )}
       {!home && !!unread?.decisions && (
         <button className="w-full truncate rounded-md bg-muted px-2 py-1 text-left text-xs font-medium" onClick={() => setOpen(true)}>
@@ -183,7 +191,7 @@ export function BotAutomations({ bot, home, onOpen, activeSessions, queuedSessio
         </div>
       )}
       <Dialog open={open} onOpenChange={setOpen}>
-        <DialogContent aria-labelledby="automations-title"
+        <DialogContent aria-labelledby="automations-title" initialFocusRef={reviewCard}
           className="max-h-[90dvh] w-[calc(100%-2rem)] max-w-lg gap-3 overflow-y-auto p-5 text-sm">
           <DialogTitle id="automations-title" className="not-sr-only min-w-0 break-words pr-6 text-lg font-semibold">{t('title')} · {bot.name}</DialogTitle>
           {(error || loadFailed) && <p role="alert" className="text-destructive">{error || t('failed')}</p>}
@@ -245,7 +253,8 @@ export function BotAutomations({ bot, home, onOpen, activeSessions, queuedSessio
               {notices.length > 0 && (
                 <section className="max-h-52 space-y-2 overflow-y-auto">
                   {notices.map((item) => (
-                    <article key={item.id} className="rounded-md bg-muted p-3">
+                    <article key={item.id} className="rounded-md bg-muted p-3"
+                      ref={dialog.reviewId === item.id ? reviewCard : undefined} tabIndex={-1}>
                       <div className="text-xs text-muted-foreground">{noticeLabel(item)} · {format(item.createdAt)}</div>
                       {item.workerTitle && <p className="break-words font-medium">{item.workerTitle}</p>}
                       <p className="mt-1 whitespace-pre-wrap break-words">{item.message}</p>

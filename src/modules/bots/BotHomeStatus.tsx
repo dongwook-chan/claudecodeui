@@ -6,6 +6,7 @@ import type { BotActivity, BotUnread } from '@/shared/types';
 
 type Props = {
   data?: BotActivity;
+  memoryReviews: BotActivity['notices'];
   now: number;
   summary?: BotUnread;
   homeId: string;
@@ -14,12 +15,14 @@ type Props = {
   failed: boolean;
   onRefresh: () => void;
   onOpen: (sessionId: string) => void;
-  onManage: () => void;
+  onManage: (reviewId?: string) => void;
 };
 
-type Row = { key: string; label: string; title: string; session?: string | null; time?: number; kind?: string };
+type Row = {
+  key: string; label: string; title: string; session?: string | null; time?: number; kind?: string; reviewId?: string;
+};
 
-function statusRows({ data, now, summary, homeId, activeSessions, queuedSessions }: Props): Row[] {
+function statusRows({ data, memoryReviews, now, summary, homeId, activeSessions, queuedSessions }: Props): Row[] {
   if (!data) return [];
   const decisions: Row[] = [];
   const approvals: Row[] = [];
@@ -100,12 +103,15 @@ function statusRows({ data, now, summary, homeId, activeSessions, queuedSessions
     if (notice.kind === 'worker') replies.push({ ...item, label: 'automation.finished' });
     if (notice.kind === 'workerFailure') waiting.push({ ...item, label: 'automation.workerFailure' });
   }
-  const rows = [...decisions, ...approvals, ...running, ...waiting, ...replies];
+  const reviews = memoryReviews.map(({ id, message }) => ({
+    key: id, label: 'homeStatus.memoryReview', title: message, reviewId: id,
+  }));
+  const rows = [...decisions, ...approvals, ...reviews, ...running, ...waiting, ...replies];
   if (next) rows.push({ key: 'next', label: 'automation.next', title: next.prompt, time: next.nextAt, kind: next.kind });
   return rows;
 }
 
-/** A compact view of the open Home Chat's automation snapshot. Management stays in the existing dialog. */
+/** BotAutomations shows the Home Chat snapshot here and handles reviews in its existing dialog. */
 export function BotHomeStatus(props: Props) {
   const { t, i18n } = useTranslation('sidebar', { keyPrefix: 'bots' });
   const [expanded, setExpanded] = useState(false);
@@ -136,7 +142,7 @@ export function BotHomeStatus(props: Props) {
       <div id={id} hidden={!expanded} className="max-h-[25dvh] overflow-y-auto">
         {expanded && rows.map(row => (
           <button key={row.key} type="button" className="flex min-h-9 w-full items-center gap-2 rounded px-2 py-1 text-left hover:bg-accent focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
-            onClick={() => row.session ? props.onOpen(row.session) : props.onManage()}>
+            onClick={() => row.session ? props.onOpen(row.session) : props.onManage(row.reviewId)}>
             <span className="line-clamp-2 min-w-0 flex-1 break-words">
               <strong>{t(row.label)}</strong>
               {row.time && <> · <time dateTime={new Date(row.time).toISOString()}>{format(row.time)}</time></>}
