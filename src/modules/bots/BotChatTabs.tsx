@@ -5,6 +5,7 @@ import { useTranslation } from 'react-i18next';
 import { BotAutomations } from '@/modules/bots/BotAutomations';
 import { BotModelPicker } from '@/modules/bots/BotModelPicker';
 import { useBotCatalog } from '@/modules/bots/context/useBotCatalog';
+import { HandoffDialog } from '@/modules/bots/modals/HandoffDialog';
 import { HomeAgentDialog } from '@/modules/bots/modals/HomeAgentDialog';
 import { api, readApiJson } from '@/shared/api';
 import { useBusySessionIdSet, useQueuedSessionIdSet } from '@/shared/context/SessionProtectionContext';
@@ -75,7 +76,7 @@ function ChatStrip({ bot, session, onOpen, onRefresh }: Props & { bot: BotSummar
 
   return (
     <nav aria-label={t('chats', { name: bot.name })} className="flex min-w-0 flex-wrap items-center gap-1 border-b border-border px-2 py-1">
-      <div className="flex min-w-0 max-w-[calc(100%-7rem)] items-center gap-1 overflow-x-auto">
+      <div className="flex min-w-0 max-w-[calc(100%-9rem)] items-center gap-1 overflow-x-auto">
         {chats.map((chat) => {
           const label = chat.home ? t('home') : chat.sessionId === previous
             ? t('previousHome') + ' · ' + BOT_AGENTS[chat.provider] + ' · ' + chat.title : chat.title;
@@ -104,6 +105,7 @@ function ChatStrip({ bot, session, onOpen, onRefresh }: Props & { bot: BotSummar
           onRefresh();
         }} />
       )}
+      <HandoffDialog key={'handoff:' + session.id} bot={bot} />
       <BotAutomations key={session.id + '/' + bot.sessionId} bot={bot} home={session.id === bot.sessionId} onOpen={onOpen}
         activeSessions={activeSessions} queuedSessions={queuedSessions} />
       {error && !draft && <span role="alert" className="text-xs text-destructive">{error}</span>}

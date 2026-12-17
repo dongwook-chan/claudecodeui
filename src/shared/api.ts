@@ -329,6 +329,10 @@ export const api = {
     update: (id: string, body: { name: string; role: string; memory: string; revision: string; projectIds?: string[]; model?: string; effort?: string }) =>
       put(`/api/bots/${encodeURIComponent(id)}`, body),
     chats: (id: string) => get(`/api/bots/${encodeURIComponent(id)}/chats`),
+    handoffs: (id: string) => get(`/api/bots/${encodeURIComponent(id)}/handoffs`),
+    handoff: (id: string, body: {
+      taskId: string; revision: string; targetId: string; targetRevision: string; context: string; confirmed: true;
+    }) => post(`/api/bots/${encodeURIComponent(id)}/handoffs`, body),
     mention: (id: string, body: { requestId: string; revision: string; content: string }) =>
       post(`/api/bots/${encodeURIComponent(id)}/mentions`, body),
     mentionStatus: (id: string, requestId: string) =>

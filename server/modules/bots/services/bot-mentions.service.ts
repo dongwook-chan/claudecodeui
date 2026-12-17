@@ -19,10 +19,11 @@ function status(user: number, id: string, requestId: string) {
   return row;
 }
 
-async function submit(user: number, id: string, requestId: string, revision: string, content: string) {
+async function submit(user: number, id: string, requestId: string, revision: string, content: string,
+  handoff?: { claim: () => void; beforeRun: () => void }) {
   const bot = botsService.mentionTarget(user, id, revision);
   const sessionId = await botsService.startSideChat(user, id, bot.provider, '@' + bot.name + ' · ' + content.slice(0, 60),
-    undefined, { requestId, revision });
+    undefined, { requestId, revision, claim: handoff?.claim });
   const session = sessionsDb.getSessionById(sessionId);
   if (!session) throw new AppError('Side chat unavailable.', { statusCode: 409, code: 'BOT_CHANGED' });
   const db = getConnection();
@@ -47,6 +48,7 @@ async function submit(user: number, id: string, requestId: string, revision: str
           current.project_path !== session.project_path || current.provider_project_path !== session.provider_project_path) {
           throw new Error('Side chat changed');
         }
+        handoff?.beforeRun();
         return providerRuntimeService.run(provider, command, options, writer);
       },
     },
@@ -55,5 +57,5 @@ async function submit(user: number, id: string, requestId: string, revision: str
   return { sessionId };
 }
 
-/** The authenticated Bots routes start a single reviewed side chat and read its own terminal result. */
+/** Bots routes and task handoffs start a single reviewed side chat and read its own terminal result. */
 export const botMentions = { submit, status };

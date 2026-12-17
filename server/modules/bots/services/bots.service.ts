@@ -169,13 +169,18 @@ function changed(): never {
   throw new AppError('Home Chat or settings changed. Review again.', { statusCode: 409, code: 'BOT_CHANGED' });
 }
 
-// The composer may have changed this session independently of the bot defaults.
-// Bind the review to both, and to the Home rules that will follow the switch.
-function homeAgent(bot: Bot) {
+function activeHome(bot: Bot) {
   const project = projectsDb.getProjectPath(homeOf(bot));
   const session = bot.sessionId && sessionsDb.getSessionById(bot.sessionId);
   if (!project || project.isArchived || !session || session.isArchived ||
     session.project_path !== project.project_path || session.provider !== bot.provider) changed();
+  return session;
+}
+
+// The composer may have changed this session independently of the bot defaults.
+// Bind the review to both, and to the Home rules that will follow the switch.
+function homeAgent(bot: Bot) {
+  const session = activeHome(bot);
   const rules = getConnection().prepare(`SELECT id, kind, proactive, enabled FROM bot_automations
     WHERE bot_id = ? AND kind <> 'worker' ORDER BY id`).all(bot.id) as
     { kind: string; proactive: number; enabled: number }[];
@@ -319,8 +324,14 @@ export const botsService = {
 
   mentionTarget,
 
+  handoffHome(user: number, id: string) {
+    const bot = find(user, id);
+    const session = activeHome(bot);
+    return { home: homeOf(bot), sessionId: session.session_id, provider: bot.provider, revision: targetRevision(bot) };
+  },
+
   async startSideChat(userId: number, id: string, provider: string, title: string, override?: Selection,
-    mention?: { requestId: string; revision: string }) {
+    mention?: { requestId: string; revision: string; claim?: () => void }) {
     const bot = find(userId, id);
     const agent = checkedAgent(provider);
     const selection = override ?? (agent === bot.provider ? defaults(id) : undefined);
@@ -337,6 +348,7 @@ export const botsService = {
         .run(userId, mention.requestId, id, sessionId).changes) {
         throw new AppError('Already submitted.', { statusCode: 409, code: 'MENTION_DUPLICATE' });
       }
+      mention?.claim?.();
       return sessionId;
     })();
   },

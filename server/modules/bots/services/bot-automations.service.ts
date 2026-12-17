@@ -274,9 +274,10 @@ function settle(rule: Dispatch, state: string, detail = rule.detail, message = '
   const enabled = !['error', 'interrupted'].includes(state) && rule.kind !== 'once' && rule.kind !== 'worker';
   db.transaction(() => {
     const result = db.prepare(`UPDATE bot_automations SET state = ?, detail = ?, fingerprint = ?,
-      enabled = ?, last_at = ?, next_at = ? WHERE id = ? AND enabled = 1 AND state = 'running'
+      enabled = ?, last_at = ?, next_at = ?, completed_session = ? WHERE id = ? AND enabled = 1 AND state = 'running'
       AND EXISTS (SELECT 1 FROM bot_automation_runs WHERE rule_id = ? AND run_id = ?)`)
-      .run(state, detail, fingerprint, Number(enabled), now, nextAt, rule.id, rule.id, rule.run_id);
+      .run(state, detail, fingerprint, Number(enabled), now, nextAt,
+        state === 'sent' && (kind === 'once' || kind === 'worker') ? sessionId : null, rule.id, rule.id, rule.run_id);
     if (!result.changes) return;
     if (message) notice(rule, kind, message, now, revision, sessionId);
     db.prepare('DELETE FROM bot_automation_runs WHERE run_id = ?').run(rule.run_id);

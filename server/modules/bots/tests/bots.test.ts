@@ -148,6 +148,172 @@ test('bot homes survive restarts and fresh chats without overwriting edits or de
     assert.equal(run.mock.callCount(), 2);
   });
 
+  await t.test('a completed task is handed off once from its original bot, even after response loss', async t => {
+    const { botAutomations } = await import('../services/bot-automations.service.js');
+    const { providerRuntimeService, sessionsService } = await import('@/modules/providers/index.js');
+    const { chatRunRegistry } = await import('@/modules/websocket/index.js');
+    t.after(() => chatRunRegistry.clearAll());
+    const activity = t.mock.method(sessionsService, 'getExternalSessionActivity', async () => null);
+    let release!: () => void;
+    const hold = new Promise<void>(resolve => { release = resolve; });
+    const run = t.mock.method(providerRuntimeService, 'run', async (...args: Parameters<typeof providerRuntimeService.run>) => {
+      const [, text, , writer] = args;
+      if (text.includes('Fail')) return writer.send({ kind: 'complete', exitCode: 1 });
+      await hold;
+      writer.send({ kind: 'text', role: 'assistant', content: 'Received', responsePhase: 'final_answer' });
+      writer.send({ kind: 'complete', exitCode: 0 });
+    });
+    const second = Number(userDb.createUser('second', 'hash').id);
+    const make = (user = owner) => call<BotResponse & { mentionRevision: string; homePath: string }>(
+      'POST', '', { ...profile, model, effort: 'low' }, 201, user);
+    const source = await make();
+    const target = await make();
+    const other = await make();
+    const foreign = await make(second);
+    const path = '/' + source.id + '/handoffs';
+    type Board = {
+      tasks: { id: string; sessionId: string; prompt: string; revision: string }[];
+      receipts: { id: string; requestId: string; sessionId: string | null; state: string; reply: string | null }[];
+    };
+    const read = () => call<Board>('GET', path);
+    async function complete(prompt: string) {
+      const at = Date.now() + 10000;
+      const data = await call<{ rules: { id: string }[] }>('POST', '/' + source.id + '/automations', { kind: 'once', at, prompt }, 201);
+      await botAutomations.tick(providerRuntimeService, at, async (input, { tracking }) => {
+        assert.equal(input.sessionId, source.sessionId);
+        tracking!.complete([
+          createNormalizedMessage({ kind: 'text', role: 'assistant', content: 'Private result', provider: 'codex' }),
+          createCompleteMessage({ exitCode: 0, provider: 'codex' }),
+        ]);
+        return { started: true, error: null };
+      });
+      const task = (await read()).tasks.find(row => row.id === data.rules[0].id);
+      assert.ok(task);
+      assert.equal(task.sessionId, source.sessionId);
+      assert.equal(task.prompt, prompt);
+      return { taskId: task.id, revision: task.revision, targetId: target.id, targetRevision: target.mentionRevision,
+        context: 'Only this', confirmed: true };
+    }
+    const body = await complete('Check @another');
+    await call('GET', path, undefined, 404, second);
+    await call('POST', path, body, 401, 0);
+    await call('POST', path, body, 404, second);
+    await call('POST', path, { ...body, targetId: foreign.id, targetRevision: foreign.mentionRevision }, 404);
+    await call('POST', path, { ...body, targetId: source.id, targetRevision: source.mentionRevision }, 409);
+    await call('POST', path, { ...body, targetId: other.id }, 409);
+    await call('POST', '/' + other.id + '/handoffs', body, 409);
+    for (const extra of [{ content: 'forged' }, { messages: [] }, { attachments: [] }, { confirmed: false },
+      { context: 'x'.repeat(1001) }, { userId: second }]) {
+      await call('POST', path, { ...body, ...extra }, 400);
+    }
+    const db = getConnection();
+    const update = db.prepare('UPDATE bot_automations SET prompt = ? WHERE id = ?');
+    update.run('Changed', body.taskId);
+    await call('POST', path, body, 409);
+    update.run('Check @another', body.taskId);
+    const state = db.prepare('UPDATE bot_automations SET state = ? WHERE id = ?');
+    state.run('running', body.taskId);
+    await call('POST', path, body, 409);
+    state.run('sent', body.taskId);
+    const original = chatRunRegistry.startRun({ appSessionId: source.sessionId, provider: 'codex',
+      providerSessionId: null, connection: null, userId: owner });
+    assert.ok(original);
+    await call('POST', path, body, 409);
+    assert.equal(chatRunRegistry.getRun(source.sessionId), original);
+    chatRunRegistry.completeRunIfCurrent(original, { exitCode: 0 });
+    activity.mock.mockImplementationOnce(async () => ({
+      sessionId: source.sessionId, provider: 'codex', startedAt: 1, lastSeq: 0, queued: true,
+    } as const));
+    await call('POST', path, body, 409);
+    const busy = t.mock.method(providerRuntimeService, 'hasBackgroundWork', (id: string) => id === source.sessionId);
+    await call('POST', path, body, 409);
+    busy.mock.restore();
+    const approval = t.mock.method(providerRuntimeService, 'getPendingApprovalsForSession', (id: string) =>
+      id === target.sessionId ? [{}] : []);
+    await call('POST', path, body, 409);
+    approval.mock.restore();
+    assert.equal(run.mock.callCount(), 0);
+    assert.deepEqual((await read()).receipts, []);
+    const history = (await call<BotResponse[]>('GET', '/' + target.id + '/chats')).length;
+    db.exec("CREATE TEMP TRIGGER fail_claim BEFORE INSERT ON bot_handoffs BEGIN SELECT RAISE(ABORT, 'test'); END");
+    await call('POST', path, body, 500);
+    db.exec('DROP TRIGGER fail_claim');
+    assert.equal((await call<BotResponse[]>('GET', '/' + target.id + '/chats')).length, history);
+    assert.equal(run.mock.callCount(), 0);
+    const responses = await Promise.all([body, { ...body, targetId: other.id, targetRevision: other.mentionRevision }]
+      .map(data => localFetch(base + path, { method: 'POST', headers: { 'content-type': 'application/json', 'x-user': String(owner) },
+        body: JSON.stringify(data) })));
+    assert.deepEqual(responses.map(r => r.status).sort(), [202, 409]);
+    const winner = responses[0].status === 202 ? target : other;
+    // Discard both responses. The source alone must recover the exact receipt.
+    const { tasks, receipts: [receipt] } = await read();
+    assert.deepEqual(tasks, []);
+    assert.equal(receipt.id, body.taskId);
+    assert.equal(receipt.state, 'running');
+    await call('GET', path, undefined, 404, second);
+    await call('GET', '/' + winner.id + '/mentions/' + receipt.requestId, undefined, 404, second);
+    assert.ok(receipt.sessionId && receipt.sessionId !== winner.sessionId);
+    assert.ok((await call<BotResponse[]>('GET', '/' + winner.id + '/chats')).some(row => row.sessionId === receipt.sessionId));
+    assert.equal(run.mock.callCount(), 1);
+    const [provider, text, options] = run.mock.calls[0].arguments;
+    assert.equal(provider, 'codex');
+    assert.equal(text, 'Task: Check @another\nStatus: completed\nSource: /session/' + source.sessionId + '\nContext: Only this');
+    assert.equal(options.cwd, winner.homePath);
+    assert.equal(options.sessionId, receipt.sessionId);
+    assert.equal(options.model, model);
+    assert.deepEqual(options.attachments, []);
+    assert.deepEqual(options.files, []);
+    assert.deepEqual(options.images, []);
+    await call('POST', path, body, 409);
+    for (const taskId of [body.taskId, receipt.sessionId, receipt.requestId]) {
+      await call('POST', '/' + winner.id + '/handoffs', { ...body, taskId, targetId: source.id,
+        targetRevision: source.mentionRevision }, 409);
+    }
+    release();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual((await read()).receipts[0], { ...receipt, state: 'completed', reply: 'Received' });
+    assert.equal((await call<BotResponse>('GET', '/' + source.id)).sessionId, source.sessionId);
+    assert.equal((await call<BotResponse>('GET', '/' + target.id)).sessionId, target.sessionId);
+    const failed = await complete('Fail');
+    await call('POST', path, failed, 202);
+    assert.equal((await read()).receipts.find(row => row.id === failed.taskId)?.state, 'failed');
+    await call('POST', path, failed, 409);
+    const deleted = await complete('Removed');
+    await call('PUT', '/' + source.id + '/automations/' + deleted.taskId, { action: 'remove' });
+    await call('POST', path, deleted, 409);
+    const changed = await complete('Stale');
+    activity.mock.mockImplementationOnce(async () => { update.run('Different', changed.taskId); return null; });
+    await call('POST', path, changed, 409);
+    const late = await complete('During gateway check');
+    let resume!: () => void;
+    activity.mock.mockImplementation(async (session: string) => {
+      if (session !== source.sessionId && session !== target.sessionId) {
+        await new Promise<void>(resolve => { resume = resolve; });
+      }
+      return null;
+    });
+    await call('POST', path, late, 202);
+    update.run('Replaced', late.taskId);
+    resume();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal((await read()).receipts.find(row => row.id === late.taskId)?.state, 'failed');
+    const removedTarget = await complete('Target removed');
+    await call('DELETE', '/' + target.id);
+    await call('POST', path, removedTarget, 404);
+    await call('POST', path, body, 409);
+    assert.equal(run.mock.callCount(), 2);
+    closeConnection();
+    await initializeDatabase();
+    const persisted = await read();
+    assert.equal(persisted.receipts.find(row => row.id === failed.taskId)?.sessionId, null);
+    assert.ok(!persisted.tasks.some(row => row.id === body.taskId));
+    await call('POST', path, { ...body, targetId: other.id, targetRevision: other.mentionRevision }, 409);
+    assert.equal(run.mock.callCount(), 2);
+    await call('DELETE', '/' + source.id);
+    await call('DELETE', '/' + other.id);
+    await call('DELETE', '/' + foreign.id, undefined, 200, second);
+  });
+
   await t.test('Home agent changes are reviewed, atomic and preserve original chat and automation targets', async t => {
     const { providerRuntimeService, sessionsService } = await import('@/modules/providers/index.js');
     const { chatRunRegistry, runDetachedChatTurn } = await import('@/modules/websocket/index.js');
@@ -380,7 +546,7 @@ test('bot homes survive restarts and fresh chats without overwriting edits or de
   assert.deepEqual(linked.projectIds, projectIds);
   assert.match(await readFile(instructions, 'utf8'), /Local notes[\s\S]*repo-two.*repo-one/);
   await call('PUT', url, before, 409);
-  await t.test('owner-scoped automation dispatch, change detection and proactive replies', async () => {
+  await t.test('owner-scoped automation dispatch, change detection and proactive replies', async suite => {
     const { botAutomations } = await import('@/modules/bots/services/bot-automations.service.js');
     const { startBotAutomations, stopBotAutomations } = await import('@/modules/bots/index.js');
     const endpoint = url + '/automations';
@@ -639,7 +805,7 @@ test('bot homes survive restarts and fresh chats without overwriting edits or de
 
     // Simulate a pre-link database, then reopen with the migration applied twice.
     const legacy = (await list()).notices.map(item => ({ ...item, homeSession: null }));
-    getConnection().exec('ALTER TABLE bot_notices DROP COLUMN worker_session');
+    getConnection().exec('ALTER TABLE bot_notices DROP COLUMN worker_session; ALTER TABLE bot_automations DROP COLUMN completed_session');
     for (let i = 0; i < 2; i++) {
       closeConnection();
       await initializeDatabase();
@@ -698,6 +864,11 @@ test('bot homes survive restarts and fresh chats without overwriting edits or de
     closeConnection();
     await initializeDatabase();
     await call('GET', endpoint, undefined, 404, owner + 1);
+    const handoffs = () => call<{ tasks: { id: string; sessionId: string; revision: string }[] }>('GET', url + '/handoffs');
+    assert.equal((await handoffs()).tasks.find(task => task.id === other.id)?.sessionId, otherId);
+    // A worker created before this migration retains a unique completion notice.
+    getConnection().prepare('UPDATE bot_automations SET completed_session = NULL WHERE id = ?').run(other.id);
+    assert.equal((await handoffs()).tasks.find(task => task.id === other.id)?.sessionId, otherId);
     const results = async () => (await list()).notices.filter(item => item.kind === 'worker');
     assert.deepEqual((await results()).map(item => [item.message, item.workerTitle, item.workerSession]), [
       ['Done', 'QA · Review B', otherId], ['Done', 'QA · Review A', workerId],
@@ -706,11 +877,36 @@ test('bot homes survive restarts and fresh chats without overwriting edits or de
     assert.deepEqual(await workers(), [{ sessionId: otherId, title: 'QA · Review B', status: 'sent' }]);
     assert.deepEqual(await call('GET', '/activity', undefined, 200, owner + 1), []);
     sessionsDb.updateSessionIsArchived(otherId, true);
+    assert.ok(!(await handoffs()).tasks.some(task => task.id === other.id));
     assert.deepEqual(await workers(), []);
     assert.equal((await list()).rules[0].workerSession, null);
     assert.equal((await results())[0].workerSession, null);
     assert.equal((await results())[0].workerTitle, null);
     sessionsDb.updateSessionIsArchived(otherId, false);
+    await suite.test('a legacy worker transfers only its task to a different provider', async t => {
+      const { providerRuntimeService, sessionsService } = await import('@/modules/providers/index.js');
+      t.mock.method(sessionsService, 'getExternalSessionActivity', async () => null);
+      const run = t.mock.method(providerRuntimeService, 'run', async (...args: Parameters<typeof providerRuntimeService.run>) => {
+        const writer = args[3];
+        writer.send({ kind: 'text', role: 'assistant', content: 'Reviewed', responsePhase: 'final_answer' });
+        writer.send({ kind: 'complete', exitCode: 0 });
+      });
+      const recipient = await call<BotResponse & { mentionRevision: string }>('POST', '', { ...profile, provider: 'claude' }, 201);
+      const task = (await handoffs()).tasks.find(task => task.id === other.id);
+      assert.ok(task);
+      const body = { taskId: task.id, revision: task.revision, targetId: recipient.id, targetRevision: recipient.mentionRevision,
+        context: '', confirmed: true };
+      const accepted = await call<BotResponse>('POST', url + '/handoffs', body, 202);
+      await call('POST', url + '/handoffs', body, 409);
+      assert.equal(run.mock.callCount(), 1);
+      const [provider, text, options] = run.mock.calls[0].arguments;
+      assert.equal(provider, 'claude');
+      assert.equal(text, 'Task: Review B\nStatus: completed\nSource: /session/' + otherId);
+      assert.equal(options.sessionId, accepted.sessionId);
+      assert.equal(options.cwd, sessionsDb.getSessionById(recipient.sessionId)?.project_path);
+      assert.ok(!(await handoffs()).tasks.some(task => task.id === other.id));
+      await call('DELETE', '/' + recipient.id);
+    });
     sessionsDb.deleteSessionById(workerId);
     assert.deepEqual((await results()).map(item => [item.message, item.workerSession]), [['Done', otherId], ['Done', null]]);
 

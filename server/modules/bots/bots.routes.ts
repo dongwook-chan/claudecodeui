@@ -3,6 +3,7 @@ import express, { type Request } from 'express';
 import { AppError, asyncHandler, createApiSuccessResponse } from '@/shared/index.js';
 
 import { botAutomations } from './services/bot-automations.service.js';
+import { botHandoffs } from './services/bot-handoffs.service.js';
 import { botMentions } from './services/bot-mentions.service.js';
 import { botsService } from './services/bots.service.js';
 
@@ -103,6 +104,25 @@ botsRoutes.post('/', asyncHandler(async (req, res) => {
 botsRoutes.put('/:id', asyncHandler(async (req, res) => {
   const bot = await botsService.update(owner(req), String(req.params.id), profile(req), field(req, 'revision', 64));
   res.json(createApiSuccessResponse(bot));
+}));
+
+botsRoutes.get('/:id/handoffs', asyncHandler(async (req, res) => {
+  res.json(createApiSuccessResponse(botHandoffs.list(owner(req), String(req.params.id))));
+}));
+
+botsRoutes.post('/:id/handoffs', asyncHandler(async (req, res) => {
+  const user = owner(req);
+  const revision = field(req, 'revision', 64);
+  const targetRevision = field(req, 'targetRevision', 64);
+  if (req.body.confirmed !== true || ![revision, targetRevision].every(value => /^[a-f0-9]{64}$/.test(value)) ||
+    Object.keys(req.body).some(key => !['taskId', 'revision', 'targetId', 'targetRevision', 'context', 'confirmed'].includes(key))) {
+    throw new AppError('Review the task first.', { statusCode: 400, code: 'INVALID_HANDOFF' });
+  }
+  const result = await botHandoffs.submit(user, String(req.params.id), {
+    taskId: field(req, 'taskId', 64), revision, targetId: field(req, 'targetId', 64), targetRevision,
+    context: field(req, 'context', 1000, true).trim(),
+  });
+  res.status(202).json(createApiSuccessResponse(result));
 }));
 
 botsRoutes.post('/:id/mentions', asyncHandler(async (req, res) => {

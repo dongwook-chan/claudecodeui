@@ -661,6 +661,9 @@ export const runMigrations = (db: Database) => {
     // Create after legacy session-table repairs so the foreign key names the canonical app id.
     db.exec(SESSION_PINS_TABLE_SCHEMA_SQL);
     db.exec(BOTS_TABLE_SCHEMA_SQL);
+    // Never infer a completed task's origin from the current Home after a switch.
+    addColumnToTableIfNotExists(db, 'bot_automations', getTableInfo(db, 'bot_automations').map(row => row.name),
+      'completed_session', 'TEXT REFERENCES sessions(session_id) ON DELETE SET NULL ON UPDATE CASCADE');
     addColumnToTableIfNotExists(db, 'bot_notices', getTableInfo(db, 'bot_notices').map(row => row.name),
       'worker_session', 'TEXT REFERENCES sessions(session_id) ON DELETE SET NULL ON UPDATE CASCADE');
     ensureProjectsForSessionPaths(db);

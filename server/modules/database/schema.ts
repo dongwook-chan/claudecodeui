@@ -340,6 +340,17 @@ CREATE TABLE IF NOT EXISTS bot_mentions (
     reply TEXT,
     PRIMARY KEY (user_id, request_id)
 );
+-- A source task can create only one mention. Deleting the recipient or its chat
+-- must not release this claim or make the original task eligible again.
+CREATE TABLE IF NOT EXISTS bot_handoffs (
+    task_id TEXT PRIMARY KEY NOT NULL,
+    source_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+    source_session TEXT REFERENCES sessions(session_id) ON DELETE SET NULL ON UPDATE CASCADE,
+    target_id TEXT NOT NULL,
+    request_id TEXT UNIQUE NOT NULL,
+    CHECK (source_id <> target_id)
+);
+CREATE INDEX IF NOT EXISTS idx_bot_handoffs_source ON bot_handoffs(source_id);
 CREATE TABLE IF NOT EXISTS bot_automations (
     id TEXT PRIMARY KEY NOT NULL,
     bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
@@ -353,6 +364,7 @@ CREATE TABLE IF NOT EXISTS bot_automations (
     schedule TEXT,
     project_id TEXT,
     worker_session TEXT REFERENCES sessions(session_id) ON DELETE SET NULL ON UPDATE CASCADE,
+    completed_session TEXT REFERENCES sessions(session_id) ON DELETE SET NULL ON UPDATE CASCADE,
     state TEXT NOT NULL DEFAULT 'waiting',
     last_at INTEGER,
     detail TEXT
