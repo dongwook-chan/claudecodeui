@@ -509,6 +509,21 @@ export async function validateWorkspacePath(requestedPath: string): Promise<Work
 // ---------------------------
 //----------------- NORMALIZED PROVIDER MESSAGE UTILITIES ------------
 /**
+ * Bots automations and mentions use only the final assistant answer from the
+ * tracked turn. Pass a single run's ordered events, including its completion.
+ * Commentary before a tool call, failed turns and partial streams have no answer.
+ */
+export function finalAssistantReply(events: NormalizedMessage[]): string | null {
+  const end = events.at(-1);
+  if (end?.kind !== 'complete' || end.exitCode !== 0 || end.aborted || events.some(event => event.kind === 'error')) {
+    return null;
+  }
+  const last = [...events].reverse().find(event => ['text', 'tool_use', 'tool_result', 'thinking'].includes(event.kind));
+  return last?.kind === 'text' && last.role === 'assistant' && last.responsePhase !== 'commentary'
+    ? last.content?.trim() || null : null;
+}
+
+/**
  * Generates a stable unique id for normalized provider messages.
  */
 export function generateMessageId(prefix = 'msg'): string {

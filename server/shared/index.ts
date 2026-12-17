@@ -4,7 +4,7 @@ export type { IProvider, IProviderAuth } from './interfaces.js';
 export { parseCliVersion, probeCliVersion, resolveConfiguredCliExecutable, runProviderCliCommand, IS_PLATFORM, isNewerVersion, isReleaseVersion, stripAnsiSequences } from './utils.js';
 
 export { appendFilesInputTag, buildCodexInputItems, normalizeImageDescriptors } from './image-attachments.js';
-export { createCompleteMessage, createNormalizedMessage } from './utils.js';
+export { createCompleteMessage, createNormalizedMessage, finalAssistantReply } from './utils.js';
 export type { AnyRecord, ProviderNotificationTarget, ProviderRuntimeContext, ProviderRuntimeWriter } from './types.js';
 
 // Database and Providers share the persisted session-pin summary contract.

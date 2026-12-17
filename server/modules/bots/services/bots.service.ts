@@ -113,6 +113,30 @@ function readProfile(bot: Bot) {
   return { profile: { ...bot, ...choice, role, memory, projectIds, revision }, instructions };
 }
 
+// Bind a selection to the exact bot, even when two bots have identical profiles.
+function mentionRevision(bot: Bot) {
+  return createHash('sha256').update(JSON.stringify([
+    bot.id, bot.provider, bot.sessionId, readProfile(bot).profile.revision,
+  ])).digest('hex');
+}
+
+function summary(bot: Bot) {
+  let revision: string | null = null;
+  try { revision = mentionRevision(bot); } catch {
+    // A damaged profile must not hide other bots or strand its settings.
+  }
+  return { ...bot, ...defaults(bot.id), homePath: path.join(root(), bot.id), mentionRevision: revision };
+}
+
+function mentionTarget(userId: number, id: string, revision: string) {
+  const bot = find(userId, id);
+  const project = projectsDb.getProjectPath(homeOf(bot));
+  if (!project || project.isArchived || mentionRevision(bot) !== revision) {
+    throw new AppError('Bot changed. Select it again.', { statusCode: 409, code: 'BOT_CHANGED' });
+  }
+  return bot;
+}
+
 function writeProfile(home: string, file: string, value: string) {
   const temp = path.join(home, randomUUID());
   try {
@@ -143,7 +167,7 @@ export const botsService = {
   list(userId: number) {
     const rows = getConnection().prepare(`SELECT ${columns} FROM bots WHERE user_id = ? ORDER BY name COLLATE NOCASE, id`)
       .all(userId) as Bot[];
-    return rows.map((bot) => ({ ...bot, ...defaults(bot.id), homePath: path.join(root(), bot.id) }));
+    return rows.map(summary);
   },
 
   details(userId: number, id: string) {
@@ -172,7 +196,7 @@ export const botsService = {
           .run(bot.id, userId, bot.name, agent);
         if (profile.selection) setDefaults(bot.id, profile.selection);
         projectsDb.createProjectPath(home, bot.name);
-        return { ...newChat(bot, home), ...defaults(bot.id), homePath: home };
+        return summary(newChat(bot, home));
       })();
     } catch (error) {
       rmSync(home, { recursive: true, force: true });
@@ -199,7 +223,7 @@ export const botsService = {
       db.prepare('UPDATE bots SET name = ? WHERE id = ?').run(profile.name, id);
       if (bot.name !== profile.name) projectsDb.updateCustomProjectName(home, profile.name);
     })();
-    return { ...bot, ...defaults(id), name: profile.name, homePath: home };
+    return summary({ ...bot, name: profile.name });
   },
 
   chats(userId: number, id: string) {
@@ -212,16 +236,26 @@ export const botsService = {
       .sort((a, b) => Number(b.home) - Number(a.home) || (a.created ?? '').localeCompare(b.created ?? ''));
   },
 
-  async startSideChat(userId: number, id: string, provider: string, title: string, override?: Selection) {
+  mentionTarget,
+
+  async startSideChat(userId: number, id: string, provider: string, title: string, override?: Selection,
+    mention?: { requestId: string; revision: string }) {
     const bot = find(userId, id);
     const agent = checkedAgent(provider);
     const selection = override ?? (agent === bot.provider ? defaults(id) : undefined);
     await validateSelection(agent, selection);
     return getConnection().transaction(() => {
-      readProfile(find(userId, id));
+      if (mention) mentionTarget(userId, id, mention.revision);
+      else readProfile(find(userId, id));
       const sessionId = randomUUID();
       sessionsDb.createAppSession(sessionId, agent, homeOf(bot), title);
       if (selection?.model) providerModelsService.recordSessionSelection(agent, sessionId, selection);
+      // Roll back the session as well if another request claimed this confirmation.
+      if (mention && !getConnection().prepare(`INSERT INTO bot_mentions (user_id, request_id, bot_id, session_id)
+        VALUES (?, ?, ?, ?) ON CONFLICT(user_id, request_id) DO NOTHING`)
+        .run(userId, mention.requestId, id, sessionId).changes) {
+        throw new AppError('Already submitted.', { statusCode: 409, code: 'MENTION_DUPLICATE' });
+      }
       return sessionId;
     })();
   },
@@ -237,10 +271,10 @@ export const botsService = {
       const home = homeOf(bot);
       const session = bot.sessionId && sessionsDb.getSessionById(bot.sessionId);
       if (!fresh && session && !session.isArchived && session.project_path === home && session.provider === bot.provider) {
-        return { ...bot, ...defaults(bot.id), homePath: home };
+        return summary(bot);
       }
       projectsDb.createProjectPath(home, bot.name);
-      return { ...newChat(bot, home), ...defaults(bot.id), homePath: home };
+      return summary(newChat(bot, home));
     })();
   },
 

@@ -34,6 +34,8 @@ import {
 } from '@/shared/chatDrafts';
 import { escapeRegExp } from '@/modules/chat/utils/chatFormatting';
 import { describeBackgroundTask, ownBackgroundTasks } from '@/modules/chat/utils/backgroundTasks';
+import { reservedBotProjectKind } from '@/shared/utils';
+import { useBotMentions } from '@/modules/chat/hooks/useBotMentions';
 import { useFileMentions } from '@/modules/chat/hooks/useFileMentions';
 import { useInputHistory } from '@/modules/chat/hooks/useInputHistory';
 import { useSlashCommands } from '@/modules/chat/hooks/useSlashCommands';
@@ -97,11 +99,6 @@ type UseChatComposerStateArgs = {
   setPendingPermissionRequests: Dispatch<SetStateAction<PendingPermissionRequest[]>>;
   /** From the capability matrix, exactly like `supportsSessionForking`; false until it has loaded. Gates the `/btw` branch. */
   supportsSideQuestions?: boolean;
-};
-
-type MentionableFile = {
-  name: string;
-  path: string;
 };
 
 type CommandExecutionResult = {
@@ -269,7 +266,7 @@ export function useChatComposerState({
   routeSessionId = null,
 }: UseChatComposerStateArgs) {
   const { t } = useTranslation('chat');
-  const { reviewSchedule } = useBotCatalog();
+  const { reviewSchedule, bots, failed } = useBotCatalog();
   // The composer text together with the chat scope it belongs to. They are one
   // state rather than a value plus a ref because they have to move in lockstep:
   // on a session switch there is one commit where the scope has already changed
@@ -677,6 +674,13 @@ export function useChatComposerState({
     onExecuteCommand: executeCommand,
   });
 
+  const ordinary = selectedProject && !reservedBotProjectKind(selectedProject.fullPath)
+    && !bots?.some(bot => bot.homePath === selectedProject.fullPath)
+    && (!routeSessionId || routeSessionId === selectedSession?.id);
+  const mentionScope = ordinary
+    ? JSON.stringify([selectedProjectId, sessionKey, sessionKey ? null : newSessionTrigger]) : null;
+  const candidates = ordinary && !failed && !editingAnchorId && inputState.scope === draftScope ? bots : null;
+  const botMentions = useBotMentions(mentionScope, candidates);
   const {
     showFileDropdown,
     filteredFiles,
@@ -686,6 +690,8 @@ export function useChatComposerState({
     setCursorPosition,
     handleFileMentionsKeyDown,
   } = useFileMentions({
+    bots: candidates,
+    onSelectBot: botMentions.select,
     selectedProject,
     input,
     setInput,
@@ -1652,7 +1658,7 @@ export function useChatComposerState({
       submitOptions?: SubmitOptions,
     ) => {
       const scope = draftScopeRef.current ?? '';
-      if (submittingScopesRef.current.has(scope)) {
+      if ((!queuedSubmission && botMentions.target) || submittingScopesRef.current.has(scope)) {
         // Still cancel the event: an ignored form submit must not reload the page.
         event.preventDefault();
         return;
@@ -1664,7 +1670,7 @@ export function useChatComposerState({
         submittingScopesRef.current.delete(scope);
       }
     },
-    [submitMessage],
+    [botMentions.target, submitMessage],
   );
 
   // The send menu's entry point: side question never becomes a turn, so it never goes
@@ -2070,7 +2076,8 @@ export function useChatComposerState({
     handleCommandSelect,
     handleToggleCommandMenu,
     showFileDropdown,
-    filteredFiles: filteredFiles as MentionableFile[],
+    botMentions,
+    filteredFiles,
     selectedFileIndex,
     renderInputWithMentions,
     selectFile,

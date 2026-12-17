@@ -72,6 +72,82 @@ test('bot homes survive restarts and fresh chats without overwriting edits or de
   assert.ok(model);
   await call('POST', '', { ...profile, model: 'not-a-model' }, 400);
   await call('POST', '', { ...profile, model, effort: 'unsupported' }, 400);
+  await t.test('mentions run only a reviewed request, once, in an owned and unchanged side chat', async (t) => {
+    const { providerRuntimeService, sessionsService } = await import('@/modules/providers/index.js');
+    const { chatRunRegistry } = await import('@/modules/websocket/index.js');
+    t.after(() => chatRunRegistry.clearAll());
+    const activity = t.mock.method(sessionsService, 'getExternalSessionActivity', async () => null);
+    let release!: () => void;
+    const hold = new Promise<void>(resolve => { release = resolve; });
+    const run = t.mock.method(providerRuntimeService, 'run', async (...args: Parameters<typeof providerRuntimeService.run>) => {
+      const [, text, , writer] = args;
+      writer.send({ kind: 'text', role: 'assistant', content: 'Progress', responsePhase: 'commentary' });
+      if (text === 'Fail') {
+        writer.send({ kind: 'complete', exitCode: 1 });
+        return;
+      }
+      await hold;
+      writer.send({ kind: 'text', role: 'assistant', content: 'Answer', responsePhase: 'final_answer' });
+      writer.send({ kind: 'complete', exitCode: 0 });
+    });
+    const make = () => call<BotResponse & { mentionRevision: string; provider: string }>('POST', '', { ...profile, model, effort: 'low' }, 201);
+    const target = await make();
+    const twin = await make();
+    const path = '/' + target.id + '/mentions';
+    const body = { requestId: 'a'.repeat(32), revision: target.mentionRevision, content: 'Only this\n@other' };
+    const result = path + '/' + body.requestId;
+    await call('POST', path, body, 401, 0);
+    await call('POST', path, body, 404, owner + 1);
+    await call('POST', '/' + twin.id + '/mentions', body, 409);
+    for (const extra of [{ content: '  ' }, { content: 1 }, { requestId: '' }, { revision: '' }, { attachments: [] },
+      { sessionId: 'wrong' }, { options: {} }, { messages: [] }, { userId: owner + 1 }]) {
+      await call('POST', path, { ...body, ...extra }, 400);
+    }
+    assert.equal(run.mock.callCount(), 0);
+    const responses = await Promise.all([1, 2].map(() => localFetch(base + path, {
+      method: 'POST', body: JSON.stringify(body), headers: { 'content-type': 'application/json', 'x-user': String(owner) },
+    })));
+    assert.deepEqual(responses.map(r => r.status).sort(), [202, 409]);
+    const { data: { sessionId } } = await responses.find(r => r.status === 202)!.json() as { data: BotResponse };
+    assert.equal(run.mock.callCount(), 1);
+    assert.notEqual(sessionId, target.sessionId);
+    assert.equal((await call<unknown[]>('GET', '/' + target.id + '/chats')).length, 2);
+    const [provider, text, options] = run.mock.calls[0].arguments;
+    assert.equal(provider, target.provider);
+    assert.equal(text, body.content);
+    const home = sessionsDb.getSessionById(target.sessionId)!.project_path;
+    assert.deepEqual(options, { sessionId, cwd: home, projectPath: home, model, effort: 'low',
+      attachments: [], images: [], files: [], skipPermissions: true, permissionMode: 'bypassPermissions',
+      toolsSettings: { skipPermissions: true } });
+    assert.deepEqual(await call('GET', result), { sessionId, state: 'running', reply: null });
+    await call('GET', result, undefined, 404, owner + 1);
+    await call('GET', '/' + twin.id + '/mentions/' + body.requestId, undefined, 404);
+    release();
+    await new Promise(resolve => setImmediate(resolve));
+    const answer = { sessionId, state: 'completed', reply: 'Answer' };
+    assert.deepEqual(await call('GET', result), answer);
+    const fail = { ...body, content: 'Fail', requestId: 'b'.repeat(32) };
+    const failed = await call('POST', path, fail, 202);
+    assert.deepEqual(await call('GET', path + '/' + fail.requestId), { sessionId: failed.sessionId, state: 'failed', reply: null });
+    assert.deepEqual(await call('GET', result), answer);
+    await call('POST', path, fail, 409);
+    const changed = { ...body, requestId: 'c'.repeat(32) };
+    let resume!: () => void;
+    activity.mock.mockImplementationOnce(() => new Promise<null>(resolve => { resume = () => resolve(null); }));
+    const pending = await call('POST', path, changed, 202);
+    const settings = await call('GET', '/' + target.id);
+    await call('PUT', '/' + target.id, { ...settings, role: 'Changed' });
+    resume();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(await call('GET', path + '/' + changed.requestId), { sessionId: pending.sessionId, state: 'failed', reply: null });
+    await call('POST', path, { ...body, requestId: 'd'.repeat(32) }, 409);
+    await call('DELETE', '/' + target.id);
+    await call('POST', path, body, 404);
+    await call('GET', result, undefined, 404);
+    await call('DELETE', '/' + twin.id);
+    assert.equal(run.mock.callCount(), 2);
+  });
+
   const bot = await call('POST', '', { ...profile, model, effort: 'high' }, 201);
   assert.equal(sessionsDb.getSessionById(bot.sessionId)?.model, model);
   assert.equal(sessionsDb.getSessionById(bot.sessionId)?.effort, 'high');

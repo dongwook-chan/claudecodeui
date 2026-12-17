@@ -2175,7 +2175,7 @@ type TaskPriority = 'high' | 'medium' | 'low' | string;
 export type BotModelChoice = { model: string; effort: string };
 
 /** A registered bot and its current Home Chat, without the editable role or notes. */
-export type BotSummary = BotModelChoice & { id: string; name: string; provider: LLMProvider; sessionId: string | null; homePath: string };
+export type BotSummary = BotModelChoice & { mentionRevision?: string | null; id: string; name: string; provider: LLMProvider; sessionId: string | null; homePath: string };
 
 /** User-configured task or read-only check for a bot's current Home Chat. */
 export type BotTrigger = {

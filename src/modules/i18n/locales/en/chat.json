@@ -1,4 +1,20 @@
 {
+  "botMention": {
+    "bot": "Bot",
+    "file": "File",
+    "title": "Ask",
+    "scope": "Only the text below will be sent to a new side chat with this bot. This chat, your draft and attachments stay here.",
+    "request": "Request to share",
+    "cancel": "Cancel",
+    "confirm": "Send to bot",
+    "changed": "The bot changed or is unavailable. Select it again.",
+    "sending": "Sending…",
+    "running": "Working…",
+    "completed": "Reply",
+    "failed": "Could not confirm the result. No automatic retry.",
+    "open": "Open side chat",
+    "dismiss": "Dismiss"
+  },
   "codeBlock": {
     "copy": "Copy",
     "copied": "Copied",

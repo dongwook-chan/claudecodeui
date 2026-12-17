@@ -12,6 +12,9 @@ import type {
 } from 'react';
 import { EraserIcon, PaperclipIcon, MessageSquareIcon, XIcon, Loader2, PencilIcon } from 'lucide-react';
 
+import BotMentionPanel from '@/modules/chat/composer/BotMentionPanel';
+import type { useBotMentions } from '@/modules/chat/hooks/useBotMentions';
+import type { MentionOption } from '@/modules/chat/hooks/useFileMentions';
 import { useVoiceInput } from '@/modules/chat/hooks/useVoiceInput';
 import { useVoiceAvailable } from '@/modules/chat/hooks/useVoiceAvailable';
 import { MCP_ELICITATION_TOOL_NAME } from '@/shared/constants';
@@ -40,11 +43,6 @@ import { ScheduleMessagePopover } from '@/modules/chat/composer/ScheduleMessageP
 import { ScheduledMessageList } from '@/modules/chat/composer/ScheduledMessageList';
 import ComposerModelMenu from '@/modules/chat/composer/ComposerModelMenu';
 import ComposerSendMenu from '@/modules/chat/composer/ComposerSendMenu';
-
-type MentionableFile = {
-  name: string;
-  path: string;
-};
 
 // A stable empty default, so a composer with no steered messages (every
 // caller but the chat tab) does not get a new array each render.
@@ -105,10 +103,11 @@ type ChatComposerProps = {
   /** Files the latest attach attempt refused (too large, or past the count limit), listed in a notice above the chips. */
   attachmentRejections: AttachmentRejection[];
   onDismissAttachmentRejections: () => void;
+  botMentions?: ReturnType<typeof useBotMentions>;
   showFileDropdown: boolean;
-  filteredFiles: MentionableFile[];
+  filteredFiles: MentionOption[];
   selectedFileIndex: number;
-  onSelectFile: (file: MentionableFile) => void;
+  onSelectFile: (file: MentionOption) => void;
   filteredCommands: SlashCommand[];
   selectedCommandIndex: number;
   onCommandSelect: (command: SlashCommand, index: number, isHover: boolean) => void;
@@ -185,6 +184,7 @@ export default function ChatComposer({
   onRemoveAttachment,
   attachmentRejections,
   onDismissAttachmentRejections,
+  botMentions,
   showFileDropdown,
   filteredFiles,
   selectedFileIndex,
@@ -218,7 +218,7 @@ export default function ChatComposer({
 }: ChatComposerProps) {
   const { t } = useTranslation('chat');
   const fileDropdownRef = useRef<HTMLDivElement | null>(null);
-  const selectedFileRef = useRef<HTMLDivElement | null>(null);
+  const selectedFileRef = useRef<HTMLButtonElement | null>(null);
   const commandMenuPosition = useMemo(() => {
     if (!isCommandMenuOpen) {
       return { top: 0, left: 16, bottom: 90 };
@@ -343,6 +343,8 @@ export default function ChatComposer({
         </div>
       )}
 
+      {botMentions && <BotMentionPanel mentions={botMentions} />}
+
       <BackgroundSendDialog
         prompt={backgroundSendPrompt}
         supportsSideQuestions={supportsSideQuestions}
@@ -380,10 +382,10 @@ export default function ChatComposer({
             className="absolute bottom-full left-0 right-0 z-50 mb-2 max-h-48 overflow-y-auto rounded-xl border border-border/50 bg-card/95 shadow-lg backdrop-blur-md"
           >
             {filteredFiles.map((file, index) => (
-              <div
-                key={file.path}
+              <button type="button"
+                key={'bot' in file ? 'bot:' + file.bot.id : 'file:' + file.path}
                 ref={index === selectedFileIndex ? selectedFileRef : undefined}
-                className={`cursor-pointer touch-manipulation border-b border-border/30 px-4 py-3 last:border-b-0 ${
+                className={`block w-full cursor-pointer touch-manipulation break-all border-b border-border/30 px-4 py-3 text-left last:border-b-0 ${
                   index === selectedFileIndex
                     ? 'bg-primary/8 text-primary'
                     : 'text-foreground hover:bg-accent/50'
@@ -398,9 +400,14 @@ export default function ChatComposer({
                   onSelectFile(file);
                 }}
               >
-                <div className="text-sm font-medium">{file.name}</div>
-                <div className="font-mono text-xs text-muted-foreground">{file.path}</div>
-              </div>
+                <span className="block text-sm font-medium">
+                  <span className="mr-2 rounded bg-muted px-1 text-xs">{t('botMention.' + ('bot' in file ? 'bot' : 'file'))}</span>
+                  {'bot' in file && '@'}{file.name}
+                </span>
+                <span className="block font-mono text-xs text-muted-foreground">
+                  {'bot' in file ? [file.bot.provider, file.bot.model, file.bot.id].filter(Boolean).join(' · ') : file.path}
+                </span>
+              </button>
             ))}
           </div>
         )}

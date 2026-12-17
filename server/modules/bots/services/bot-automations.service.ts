@@ -5,7 +5,7 @@ import path from 'node:path';
 import { getConnection, projectsDb, sessionsDb } from '@/modules/database/index.js';
 import { codexAutomationTurn, codexWorkerOutcomes, sessionsService } from '@/modules/providers/index.js';
 import { chatRunRegistry, onRunSettled, runDetachedChatTurn, type ProviderRuntimeGateway } from '@/modules/websocket/index.js';
-import { AppError, type NormalizedMessage } from '@/shared/index.js';
+import { AppError, finalAssistantReply, type NormalizedMessage } from '@/shared/index.js';
 
 import { calendarSchedule, nextCalendarRun } from './bot-calendar.service.js';
 import { botLook } from './bot-look.service.js';
@@ -51,13 +51,7 @@ function workerPrompt(role: string, task: string) {
 function recordTerminal(id: string, events: NormalizedMessage[]) {
   const end = events.at(-1);
   if (end?.kind !== 'complete') return;
-  const success = end.exitCode === 0 && !end.aborted && !events.some(event => event.kind === 'error');
-  // Unphased providers can end with assistant text. Narration before a tool
-  // call or an explicit commentary block is never the answer.
-  const last = [...events].reverse().find(event =>
-    ['text', 'tool_use', 'tool_result', 'thinking'].includes(event.kind));
-  const reply = success && last?.kind === 'text' && last.role === 'assistant' && last.responsePhase !== 'commentary'
-    ? last.content?.trim() : null;
+  const reply = finalAssistantReply(events);
   getConnection().prepare(`UPDATE bot_automation_runs SET terminal_at = ?, outcome = ?, reply = ?
     WHERE run_id = ? AND outcome IS NULL`).run(Date.now(), end.aborted ? 'stopped' : reply ? 'completed' : 'unknown', reply ?? null, id);
 }

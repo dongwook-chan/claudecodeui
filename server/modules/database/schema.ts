@@ -330,6 +330,16 @@ CREATE TABLE IF NOT EXISTS bot_chat_defaults (
     model TEXT NOT NULL,
     effort TEXT NOT NULL
 );
+-- Each confirmation owns a fresh side chat. Keep the receipt even if its session is deleted.
+CREATE TABLE IF NOT EXISTS bot_mentions (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    request_id TEXT NOT NULL,
+    bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+    session_id TEXT UNIQUE REFERENCES sessions(session_id) ON DELETE SET NULL ON UPDATE CASCADE,
+    state TEXT NOT NULL DEFAULT 'running' CHECK(state IN ('running','completed','failed')),
+    reply TEXT,
+    PRIMARY KEY (user_id, request_id)
+);
 CREATE TABLE IF NOT EXISTS bot_automations (
     id TEXT PRIMARY KEY NOT NULL,
     bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,

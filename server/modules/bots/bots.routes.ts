@@ -3,6 +3,7 @@ import express, { type Request } from 'express';
 import { AppError, asyncHandler, createApiSuccessResponse } from '@/shared/index.js';
 
 import { botAutomations } from './services/bot-automations.service.js';
+import { botMentions } from './services/bot-mentions.service.js';
 import { botsService } from './services/bots.service.js';
 
 function owner(req: Request): number {
@@ -102,6 +103,23 @@ botsRoutes.post('/', asyncHandler(async (req, res) => {
 botsRoutes.put('/:id', asyncHandler(async (req, res) => {
   const bot = await botsService.update(owner(req), String(req.params.id), profile(req), field(req, 'revision', 64));
   res.json(createApiSuccessResponse(bot));
+}));
+
+botsRoutes.post('/:id/mentions', asyncHandler(async (req, res) => {
+  const user = owner(req);
+  const requestId = field(req, 'requestId', 32);
+  const revision = field(req, 'revision', 64);
+  const content = field(req, 'content', 8000);
+  if (!/^[a-f0-9]{32}$/.test(requestId) || !/^[a-f0-9]{64}$/.test(revision) ||
+      Object.keys(req.body).some(key => !['requestId', 'revision', 'content'].includes(key))) {
+    throw new AppError('Invalid bot request.', { statusCode: 400, code: 'INVALID_MENTION' });
+  }
+  const result = await botMentions.submit(user, String(req.params.id), requestId, revision, content);
+  res.status(202).json(createApiSuccessResponse(result));
+}));
+
+botsRoutes.get('/:id/mentions/:requestId', asyncHandler(async (req, res) => {
+  res.json(createApiSuccessResponse(botMentions.status(owner(req), String(req.params.id), String(req.params.requestId))));
 }));
 
 botsRoutes.get('/:id/chats', asyncHandler(async (req, res) => {

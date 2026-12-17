@@ -329,6 +329,10 @@ export const api = {
     update: (id: string, body: { name: string; role: string; memory: string; revision: string; projectIds?: string[]; model?: string; effort?: string }) =>
       put(`/api/bots/${encodeURIComponent(id)}`, body),
     chats: (id: string) => get(`/api/bots/${encodeURIComponent(id)}/chats`),
+    mention: (id: string, body: { requestId: string; revision: string; content: string }) =>
+      post(`/api/bots/${encodeURIComponent(id)}/mentions`, body),
+    mentionStatus: (id: string, requestId: string) =>
+      get(`/api/bots/${encodeURIComponent(id)}/mentions/${encodeURIComponent(requestId)}`),
     startSideChat: (id: string, provider: string, title: string, selection?: { model: string; effort: string }) =>
       post(`/api/bots/${encodeURIComponent(id)}/chats`, { provider, title, ...selection }),
     chat: (id: string, fresh: boolean) => post(`/api/bots/${encodeURIComponent(id)}/chat`, { fresh }),

@@ -3,7 +3,7 @@ import type { Dispatch, KeyboardEvent, RefObject, SetStateAction } from 'react';
 
 import { api } from '@/shared/api';
 import { escapeRegExp } from '@/modules/chat/utils/chatFormatting';
-import type { Project } from '@/shared/types';
+import type { BotSummary, Project } from '@/shared/types';
 
 type ProjectFileNode = {
   name: string;
@@ -18,7 +18,11 @@ export type MentionableFile = {
   relativePath?: string;
 };
 
+export type MentionOption = MentionableFile | { bot: BotSummary; name: string };
+
 type UseFileMentionsOptions = {
+  bots?: BotSummary[] | null;
+  onSelectBot?: (bot: BotSummary) => void;
   selectedProject: Project | null;
   input: string;
   setInput: Dispatch<SetStateAction<string>>;
@@ -54,11 +58,11 @@ const haveSameFiles = (left: MentionableFile[], right: MentionableFile[]) =>
     (file, index) => file.path === right[index].path && file.relativePath === right[index].relativePath,
   );
 
-export function useFileMentions({ selectedProject, input, setInput, textareaRef }: UseFileMentionsOptions) {
+export function useFileMentions({ selectedProject, input, setInput, textareaRef, bots, onSelectBot }: UseFileMentionsOptions) {
   const projectId = selectedProject?.projectId;
   const [fileList, setFileList] = useState<MentionableFile[]>([]);
   const [fileMentions, setFileMentions] = useState<string[]>([]);
-  const [filteredFiles, setFilteredFiles] = useState<MentionableFile[]>([]);
+  const [filteredFiles, setFilteredFiles] = useState<MentionOption[]>([]);
   const [showFileDropdown, setShowFileDropdown] = useState(false);
   const [selectedFileIndex, setSelectedFileIndex] = useState(-1);
   const [cursorPosition, setCursorPosition] = useState(0);
@@ -146,7 +150,14 @@ export function useFileMentions({ selectedProject, input, setInput, textareaRef 
     }
 
     const textAfterAt = textBeforeCursor.slice(lastAtIndex + 1);
-    if (textAfterAt.includes(' ')) {
+    const query = textAfterAt.toLowerCase();
+    // A bot starts at a word boundary. Never interpret the domain of an email as a bot.
+    const matchingBots = (lastAtIndex === 0 || /\s/.test(textBeforeCursor[lastAtIndex - 1])) && !/[\r\n]/.test(query) && !/^\s/.test(query)
+      ? bots?.filter(bot => bot.mentionRevision && bot.name.toLowerCase().includes(query))
+        .map(bot => ({ bot, name: bot.name })) ?? []
+      : [];
+    const spaced = /\s/.test(query);
+    if (spaced && !matchingBots.length) {
       setShowFileDropdown(false);
       setAtSymbolPosition(-1);
       return;
@@ -159,13 +170,13 @@ export function useFileMentions({ selectedProject, input, setInput, textareaRef 
     const matchingFiles = fileList
       .filter(
         (file) =>
-          file.name.toLowerCase().includes(textAfterAt.toLowerCase()) ||
-          file.path.toLowerCase().includes(textAfterAt.toLowerCase()),
+          file.name.toLowerCase().includes(query) ||
+          file.path.toLowerCase().includes(query),
       )
       .slice(0, 10);
 
-    setFilteredFiles(matchingFiles);
-  }, [input, cursorPosition, fileList]);
+    setFilteredFiles([...matchingBots, ...matchingFiles]);
+  }, [input, cursorPosition, fileList, bots]);
 
   const activeFileMentions = useMemo(() => {
     if (!input || fileMentions.length === 0) {
@@ -219,10 +230,21 @@ export function useFileMentions({ selectedProject, input, setInput, textareaRef 
   );
 
   const selectFile = useCallback(
-    (file: MentionableFile) => {
+    (file: MentionOption) => {
+      if ('bot' in file) {
+        if (!onSelectBot || atSymbolPosition < 0 || input[atSymbolPosition] !== '@' ||
+            !bots?.some(bot => bot.id === file.bot.id && bot.mentionRevision === file.bot.mentionRevision)) return;
+        fileListRequestRef.current?.abort();
+        setShowFileDropdown(false);
+        setAtSymbolPosition(-1);
+        setInput(input.slice(0, atSymbolPosition) + input.slice(cursorPosition));
+        setCursorPosition(atSymbolPosition);
+        onSelectBot(file.bot);
+        return;
+      }
       const textBeforeAt = input.slice(0, atSymbolPosition);
       const textAfterAtQuery = input.slice(atSymbolPosition);
-      const spaceIndex = textAfterAtQuery.indexOf(' ');
+      const spaceIndex = textAfterAtQuery.indexOf(' ', cursorPosition - atSymbolPosition);
       const textAfterQuery = spaceIndex !== -1 ? textAfterAtQuery.slice(spaceIndex) : '';
 
       const newInput = `${textBeforeAt}${file.path} ${textAfterQuery}`;
@@ -255,12 +277,12 @@ export function useFileMentions({ selectedProject, input, setInput, textareaRef 
         }
       });
     },
-    [input, atSymbolPosition, textareaRef, setInput],
+    [input, atSymbolPosition, cursorPosition, textareaRef, setInput, bots, onSelectBot],
   );
 
   const handleFileMentionsKeyDown = useCallback(
     (event: KeyboardEvent<HTMLTextAreaElement>): boolean => {
-      if (!showFileDropdown) {
+      if (!showFileDropdown || event.nativeEvent?.isComposing) {
         return false;
       }
 
@@ -297,11 +319,13 @@ export function useFileMentions({ selectedProject, input, setInput, textareaRef 
 
       if (event.key === 'Tab' || event.key === 'Enter') {
         event.preventDefault();
-        if (selectedFileIndex >= 0) {
-          selectFile(filteredFiles[selectedFileIndex]);
-        } else if (filteredFiles.length > 0) {
-          selectFile(filteredFiles[0]);
+        // A bare Enter on a possible bot must neither pick an arbitrary recipient
+        // nor submit the text to the ordinary model. Escape keeps it as text.
+        if (selectedFileIndex < 0 && 'bot' in filteredFiles[0]) {
+          setSelectedFileIndex(0);
+          return true;
         }
+        selectFile(filteredFiles[Math.max(0, selectedFileIndex)]);
         return true;
       }
 

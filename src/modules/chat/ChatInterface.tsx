@@ -271,6 +271,7 @@ function ChatInterface({
     resetCommandMenuState,
     handleCommandSelect,
     handleToggleCommandMenu,
+    botMentions,
     showFileDropdown,
     filteredFiles,
     selectedFileIndex,
@@ -740,6 +741,7 @@ function ChatInterface({
           }
           attachmentRejections={attachmentRejections}
           onDismissAttachmentRejections={dismissAttachmentRejections}
+          botMentions={botMentions}
           showFileDropdown={showFileDropdown}
           filteredFiles={filteredFiles}
           selectedFileIndex={selectedFileIndex}
