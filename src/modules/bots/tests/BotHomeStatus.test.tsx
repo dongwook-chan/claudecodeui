@@ -343,3 +343,17 @@ test('recovery opens the original Home for active tasks, questions and failures 
   fireEvent.click(within(card).getByRole('button', { name: 'openOriginal' }));
   assert.deepEqual(open.mock.calls.flat(), ['question-home', 'active-home', 'failed-home']);
 });
+
+test('a side chat never redirects a recovered answer to the replacement Home', async () => {
+  const notices = [
+    { ...notice('saved', 'once'), workerSession: null, homeSession: null },
+    { ...notice('linked', 'interval'), workerSession: null, homeSession: 'original-home' },
+  ];
+  vi.mocked(api.bots.automations).mockImplementation(async () => ok({ ...empty, notices }));
+  render(view('side'));
+  fireEvent.click(await screen.findByRole('button', { name: 'title' }));
+  const saved = (await screen.findByText('message-saved')).closest('article')!;
+  assert.deepEqual(within(saved).getAllByRole('button').map(button => button.textContent), ['dismiss']);
+  fireEvent.click(screen.getByRole('button', { name: 'openOriginal' }));
+  assert.deepEqual(open.mock.calls, [['original-home']]);
+});

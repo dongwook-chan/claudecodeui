@@ -399,6 +399,14 @@ test('bot homes survive restarts and fresh chats without overwriting edits or de
     }
 
     await call('POST', endpoint, { kind: 'worker', projectId: 'unknown', prompt: 'Check' }, 400);
+    // A pending Home question must not prevent an independent worker launch.
+    const homeJob = (await add({ kind: 'once', at: Date.now() + 10000 })).rules[0];
+    await botAutomations.tick(runtime, homeJob.nextAt, async (_, { tracking }) => {
+      tracking!.complete(reply('NEEDS_YOU: Which version?'));
+      return { started: true, error: null };
+    });
+    const question = (await list()).notices.find(entry => entry.kind === 'decision' && !entry.dismissed);
+    assert.ok(question);
     const delegate = async (prompt: string) => (await add({ kind: 'worker', projectId: first.project_id, prompt })).rules[0];
     const worker = await delegate('Review A');
     let workerId = '';
@@ -410,6 +418,8 @@ test('bot homes survive restarts and fresh chats without overwriting edits or de
       return { started: true, error: null };
     });
     assert.equal((await list()).rules[0].state, 'sent');
+    await call('POST', url + '/notices/' + question.id + '/dismiss', { resolve: true });
+    await control(homeJob.id, 'remove');
     const worktree = sessionsDb.getSessionById(workerId)?.project_path;
     assert.ok(worktree && worktree !== first.project_path && worktree !== home);
     assert.equal(execFileSync('git', ['branch', '--show-current'], { cwd: worktree, encoding: 'utf8' }).trim(), 'bot/' + worker.id);

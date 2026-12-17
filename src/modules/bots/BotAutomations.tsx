@@ -280,10 +280,9 @@ export function BotAutomations({ bot, home, onOpen, activeSessions, queuedSessio
                           <Button size="sm" variant="outline" onClick={() => navigate(item.workerSession!)}>{t('openWorker')}</Button>
                         )}
                         {home && item.kind === 'look' && <Button size="sm" variant="ghost" onClick={() => reply(item.message)}>{t('reply')}</Button>}
-                        {!home && !item.homeSession && bot.sessionId && <Button size="sm" variant="ghost" onClick={() => {
-                          setOpen(false);
-                          if (bot.sessionId) onOpen(bot.sessionId);
-                        }}>{t('home')}</Button>}
+                        {!home && !item.homeSession && bot.sessionId && (item.kind === 'look' || item.kind === 'memory') && (
+                          <Button size="sm" variant="ghost" onClick={() => navigate(bot.sessionId!)}>{t('home')}</Button>
+                        )}
                         {!!item.reviewable && (
                           <Button size="sm" variant="outline" disabled={busy} onClick={() =>
                             void save(() => api.bots.reviewMemory(bot.id, item.id, item.applied ? 'undo' : 'apply'))}>

@@ -90,6 +90,9 @@ export function codexAutomationTurn(thread: string, since: number | null, matche
       const reply = turn.status === 'completed' && typeof turn.answer === 'string' ? turn.answer.trim() : '';
       return { id: original, status: turn.status, reply: reply !== turn.prompt.trim() ? reply : '' };
     }
+    // The matching chain ends at a quota failure. Only the session queue
+    // can establish that a continuation is still pending.
+    if (original) return { id: original, status: 'quota', reply: '' };
   } catch {
     // Missing/locked or old projections cannot establish delivery.
   } finally {

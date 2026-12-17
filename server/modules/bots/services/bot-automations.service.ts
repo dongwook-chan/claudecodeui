@@ -286,35 +286,52 @@ async function reconcile(rule: Pending, runtime: ProviderRuntimeGateway) {
   const db = getConnection();
   if (rule.outcome === 'stopped') return settle(rule, 'interrupted');
   const worker = rule.kind === 'worker';
-  const id = rule.session_id;
-  const session = id && sessionsDb.getSessionById(id);
+  const session = rule.session_id ? sessionsDb.getSessionById(rule.session_id) : null;
   const home = path.join(os.homedir(), '.cloudcli-bots', rule.bot_id);
-  if (!id || !session || session.isArchived || (worker
-    ? rule.worker_session !== id || path.basename(session.project_path ?? '') !== 'bot-' + rule.id
+  if (session && (worker
+    ? rule.worker_session !== session.session_id || path.basename(session.project_path ?? '') !== 'bot-' + rule.id
     : session.project_path !== home)) return pause(rule);
-  if (worker && db.prepare(`SELECT 1 FROM bot_notices WHERE bot_id = ? AND worker_session = ?
-    AND kind IN ('worker', 'decision')`).get(rule.bot_id, id)) return settle(rule, 'sent');
-  if (runtime.getPendingApprovalsForSession(id).length) return;
-  const live = chatRunRegistry.getRun(id);
-  if (live?.tracking?.id === rule.run_id && live.status === 'running') return;
+  // Session deletion clears the foreign key, but the terminal event belongs
+  // to this run. Keep its answer without linking a replacement Home.
+  const id = session && !session.isArchived ? session.session_id : null;
+  if (id) {
+    if (worker && db.prepare(`SELECT 1 FROM bot_notices WHERE bot_id = ? AND worker_session = ?
+      AND kind IN ('worker', 'decision')`).get(rule.bot_id, id)) return settle(rule, 'sent');
+    if (runtime.getPendingApprovalsForSession(id).length) return;
+    const live = chatRunRegistry.getRun(id);
+    if (live?.tracking?.id === rule.run_id && live.status === 'running') return;
+  }
 
   let reply = rule.outcome === 'completed' ? rule.reply : null;
-  const thread = session.provider_session_id;
+  const thread = session?.provider_session_id;
   // A lost transport reply leaves the native turn authoritative. Never let a
   // later manual submission with the same text stand in for the original.
   if ((rule.outcome === null || rule.outcome === 'unknown') && rule.dispatched_at !== null &&
-    thread && session.provider === 'codex' && rule.input_hash &&
+    id && thread && session.provider === 'codex' && rule.input_hash &&
     (!rule.thread_id || rule.thread_id === thread)) {
-    const turn = codexAutomationTurn(thread, worker ? null : rule.dispatched_at,
+    const readTurn = () => codexAutomationTurn(thread, worker ? null : rule.dispatched_at,
       (prompt, createdAt) => digest(prompt) === rule.input_hash &&
         (rule.terminal_at === null || createdAt <= rule.terminal_at));
+    let turn = readTurn();
     if (turn && (!rule.turn_id || turn.id === rule.turn_id)) {
-      if (turn.status === 'interrupted') return settle(rule, 'interrupted');
-      if (turn.status === 'inProgress') {
+      if (turn.status === 'inProgress' || turn.status === 'quota') {
         db.prepare('UPDATE bot_automation_runs SET thread_id = ?, turn_id = ? WHERE run_id = ?')
           .run(thread, turn.id, rule.run_id);
-        if (runtime.hasBackgroundWork(id) || await sessionsService.getExternalSessionActivity(id)) return;
+        if (turn.status === 'inProgress' && runtime.hasBackgroundWork(id)) return;
+        const activity = await sessionsService.getExternalSessionActivity(id).catch(() => null);
+        if (!db.open || runtime.getPendingApprovalsForSession(id).length) return;
+        if (activity?.queued || (turn.status === 'inProgress' && activity)) return;
+        // The continuation may have started or finished during the lookup.
+        // A failed turn alone cannot turn unrelated activity into a retry.
+        const current = sessionsDb.getSessionById(id);
+        if (!current || current.isArchived || current.provider_session_id !== thread ||
+          current.project_path !== session.project_path) return pause(rule);
+        const latest = readTurn();
+        if (latest?.id !== turn.id) return pause(rule, id);
+        if (latest.status === 'inProgress' && (activity || runtime.hasBackgroundWork(id))) return;
+        turn = latest;
       }
+      if (turn.status === 'interrupted') return settle(rule, 'interrupted');
       reply = turn.reply;
     }
   }
@@ -502,6 +519,8 @@ async function tick(runtime: ProviderRuntimeGateway, now = Date.now(), send = ru
   }
   const due = db.prepare(`SELECT a.*, b.user_id FROM bot_automations a JOIN bots b ON b.id = a.bot_id
     WHERE a.enabled = 1 AND a.next_at <= ? AND a.state NOT IN ('running', 'paused', 'interrupted', 'error', 'stopped')
+    AND (a.kind = 'worker' OR NOT EXISTS (SELECT 1 FROM bot_notices n WHERE n.bot_id = a.bot_id
+      AND n.worker_session = b.session_id AND n.kind = 'decision' AND n.dismissed = 0))
     AND NOT EXISTS (SELECT 1 FROM bot_automations p WHERE p.bot_id = a.bot_id AND p.state = 'running' AND p.enabled = 1)
     ORDER BY a.next_at, a.rowid`).all(now) as Array<Rule & { user_id: number }>;
   for (const row of due) {
