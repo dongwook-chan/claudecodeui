@@ -17,7 +17,7 @@ export function BotCatalogProvider({ children }: { children: ReactNode }) {
       .catch(() => { if (active) setFailed(true); });
     return () => { active = false; };
   }, []);
-  // Poll counts only when this account has bots. Messages stay in the open bot.
+  // Poll counts and worker titles only when this account has bots. Messages stay in the open bot.
   const [activity, setActivity] = useState<BotUnread[]>([]);
   // Dismissing a message refreshes counts immediately.
   const [revision, refresh] = useState(0);
