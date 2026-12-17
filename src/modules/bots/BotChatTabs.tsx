@@ -6,6 +6,7 @@ import { BotAutomations } from '@/modules/bots/BotAutomations';
 import { BotModelPicker } from '@/modules/bots/BotModelPicker';
 import { useBotCatalog } from '@/modules/bots/context/useBotCatalog';
 import { api, readApiJson } from '@/shared/api';
+import { useBusySessionIdSet, useQueuedSessionIdSet } from '@/shared/context/SessionProtectionContext';
 import { BOT_AGENTS, DEFAULT_EFFORT_VALUE } from '@/shared/constants';
 import type { BotChat, BotModelChoice, BotSummary, LLMProvider, Project, ProjectSession } from '@/shared/types';
 import { Button, Dialog, DialogContent, DialogTitle, Input, LLMProviderLogo } from '@/shared/ui';
@@ -26,6 +27,8 @@ export function BotChatTabs(props: Props) {
 
 function ChatStrip({ bot, session, onOpen, onRefresh }: Props & { bot: BotSummary }) {
   const { t } = useTranslation('sidebar', { keyPrefix: 'bots' });
+  const activeSessions = useBusySessionIdSet();
+  const queuedSessions = useQueuedSessionIdSet();
   // The bot can have more sessions than the first project page.
   const [chats, setChats] = useState<BotChat[]>([]);
   // Opening a dialog starts a new draft. Cancelling it never allocates a session.
@@ -84,7 +87,8 @@ function ChatStrip({ bot, session, onOpen, onRefresh }: Props & { bot: BotSummar
       </div>
       <Button variant="ghost" size="icon" className="size-8 shrink-0" aria-label={t('side')} title={t('side')}
         onClick={() => { setError(''); setDraft({ title: '', provider: bot.provider }); }}><Plus /></Button>
-      <BotAutomations bot={bot} home={session.id === bot.sessionId} onOpen={onOpen} />
+      <BotAutomations key={bot.sessionId} bot={bot} home={session.id === bot.sessionId} onOpen={onOpen}
+        activeSessions={activeSessions} queuedSessions={queuedSessions} />
       {error && !draft && <span role="alert" className="text-xs text-destructive">{error}</span>}
       <Dialog open={!!draft} onOpenChange={(open) => { if (!open && !busy) { setDraft(null); setError(''); } }}>
         {draft && (

@@ -48,7 +48,7 @@ export function BotCatalogProvider({ children }: { children: ReactNode }) {
     };
   }, [refreshBots]);
   // Poll counts and worker titles only when this account has bots. Messages stay in the open bot.
-  const [activity, setActivity] = useState<BotUnread[]>([]);
+  const [{ activity, activityAt }, setActivity] = useState({ activity: [] as BotUnread[], activityAt: 0 });
   // Dismissing a message refreshes counts immediately.
   const [revision, refresh] = useState(0);
   const hasBots = Boolean(bots?.length);
@@ -61,7 +61,7 @@ export function BotCatalogProvider({ children }: { children: ReactNode }) {
       pending = true;
       try {
         const { data } = await readApiJson<{ data: BotUnread[] }>(await api.bots.activity());
-        if (active) setActivity(data);
+        if (active) setActivity({ activity: data, activityAt: Date.now() });
       } catch {
         // Keep the previous count across brief disconnects.
       } finally {
@@ -78,5 +78,5 @@ export function BotCatalogProvider({ children }: { children: ReactNode }) {
     };
   }, [hasBots, revision]);
   const refreshActivity = () => refresh((n) => n + 1);
-  return <BotCatalog.Provider value={{ bots, setBots, refreshBots, failed, activity: hasBots ? activity : [], refreshActivity }}>{children}</BotCatalog.Provider>;
+  return <BotCatalog.Provider value={{ bots, setBots, refreshBots, failed, activity: hasBots ? activity : [], activityAt, refreshActivity }}>{children}</BotCatalog.Provider>;
 }

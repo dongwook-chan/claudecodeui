@@ -11,6 +11,11 @@ const translate = (key: string, options?: { count?: number }) =>
   options?.count === undefined ? key : `${key} ${options.count}`;
 vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: translate }) }));
 
+vi.mock('@/shared/context/SessionProtectionContext', () => ({
+  useBusySessionIdSet: () => new Set(),
+  useQueuedSessionIdSet: () => new Set(),
+}));
+
 const bot = { model: 'test-model', effort: 'high', homePath: '/bot', id: 'a', sessionId: 'chat1', name: 'Reviewer', provider: 'codex' };
 const details = { ...bot, projectIds: [], revision: 'revision', role: 'Review releases', memory: 'One change at a time' };
 const ok = (data: unknown) => new Response(JSON.stringify({ success: true, data }));

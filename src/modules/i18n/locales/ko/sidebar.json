@@ -37,6 +37,15 @@
     "agentDefault": "에이전트 기본값",
     "defaultsHint": "새 대화에 적용합니다. 대화마다 모델과 추론 강도를 변경할 수 있습니다.",
     "modelsFailed": "모델을 불러오지 못했습니다. 에이전트 기본값은 사용할 수 있습니다.",
+    "homeStatus": {
+      "title": "현황",
+      "loading": "현황 확인 중…",
+      "failed": "현황을 불러오지 못했습니다",
+      "unknown": "상태 미확인",
+      "empty": "현재 작업과 다음 예약이 없습니다",
+      "queued": "재시도 대기",
+      "refresh": "현황 새로고침"
+    },
     "workerStatus": {"running": "진행 중", "sent": "완료", "error": "실패", "stopped": "중지됨", "approval": "승인 대기", "decision": "답변 대기"},
     "workers": "워커",
     "workerNeedsYouCount": "응답 필요 {{count}}건",

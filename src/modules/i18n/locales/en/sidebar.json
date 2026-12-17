@@ -37,6 +37,15 @@
     "agentDefault": "Agent default",
     "defaultsHint": "Used for new chats only. You can change the model and effort in each chat.",
     "modelsFailed": "Could not load models. You can still use the agent default.",
+    "homeStatus": {
+      "title": "Activity",
+      "loading": "Checking activity…",
+      "failed": "Could not load activity",
+      "unknown": "Status unknown",
+      "empty": "No current tasks or upcoming runs",
+      "queued": "Waiting to retry",
+      "refresh": "Refresh activity"
+    },
     "workerStatus": {"running": "Running", "sent": "Finished", "error": "Failed", "stopped": "Stopped", "approval": "Awaiting approval", "decision": "Awaiting reply"},
     "workers": "Workers",
     "workerNeedsYouCount": "{{count}} needs you",

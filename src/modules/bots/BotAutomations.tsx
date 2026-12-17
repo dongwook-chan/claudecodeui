@@ -1,14 +1,21 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { X, Zap } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 
+import { BotHomeStatus } from '@/modules/bots/BotHomeStatus';
 import { useBotCatalog } from '@/modules/bots/context/useBotCatalog';
 import { usePaletteOps } from '@/modules/command-palette';
 import { api, readApiJson } from '@/shared/api';
 import type { BotActivity, BotSummary, BotTrigger } from '@/shared/types';
 import { Button, Dialog, DialogContent, DialogTitle, Input } from '@/shared/ui';
 
-type Props = { bot: BotSummary; home: boolean; onOpen: (id: string) => void };
+type Props = {
+  bot: BotSummary;
+  home: boolean;
+  onOpen: (id: string) => void;
+  activeSessions?: ReadonlySet<string>;
+  queuedSessions?: ReadonlySet<string>;
+};
 const initial: BotTrigger = { kind: 'interval', minutes: 60, prompt: '', proactive: false };
 const weekdays = Array.from({ length: 7 }, (_, i) =>
   new Date(2024, 0, 7 + i).toLocaleDateString(undefined, { weekday: 'short' }));
@@ -22,16 +29,19 @@ function describeSchedule(value: string) {
 const format = (time: number) => new Date(time).toLocaleString();
 
 /** Bot chat controls, including a compact Home Chat inbox for unsolicited messages. */
-export function BotAutomations({ bot, home, onOpen }: Props) {
+export function BotAutomations({ bot, home, onOpen, activeSessions, queuedSessions }: Props) {
   const { t } = useTranslation('sidebar', { keyPrefix: 'bots.automation' });
   const { t: workerStatus } = useTranslation('sidebar', { keyPrefix: 'bots.workerStatus' });
-  const { activity, refreshActivity } = useBotCatalog();
+  const { activity, activityAt, refreshActivity } = useBotCatalog();
   const { insertComposerText } = usePaletteOps();
   const unread = activity.find((item) => item.botId === bot.id);
   // The same dialog manages schedules from any chat belonging to this bot.
   const [open, setOpen] = useState(false);
   // Only fetch full notices for the open bot.
-  const [data, setData] = useState<BotActivity>();
+  const [snapshot, setSnapshot] = useState<{ data: BotActivity; at: number; signal: string }>();
+  const data = snapshot?.data;
+  const now = Math.max(snapshot?.at ?? 0, activityAt);
+  const [loadFailed, setLoadFailed] = useState(false);
   // Drafts are local until explicitly added.
   const [draft, setDraft] = useState(initial);
   // Keep server errors visible until the next attempt.
@@ -52,24 +62,44 @@ export function BotAutomations({ bot, home, onOpen }: Props) {
     return current ? workerStatus(current) : t(item.kind);
   }
   const notices = data?.notices.filter((notice) => notice.kind !== 'decision') ?? [];
-  const latest = notices.find((notice) => !notice.dismissed);
+  // The Home strip already links worker updates. Keep the full history in the dialog.
+  const latest = notices.find(notice => !notice.dismissed && !notice.workerSession);
   const supported = ['claude', 'codex'].includes(bot.provider);
 
+  // Activity may omit a bot with scheduled work and zero unread items. Reuse the
+  // catalog and session updates without polling the detail endpoint for an idle Home.
+  const sessions = [bot.sessionId, ...(unread?.workers ?? []).map(worker => worker.sessionId)];
+  const signal = JSON.stringify([unread, sessions.filter(id => id && activeSessions?.has(id))]);
+  const current = !loadFailed && snapshot?.signal === signal;
+  const load = useCallback(() => {
+    if (busy) return;
+    const id = ++request.current;
+    return api.bots.automations(bot.id)
+      .then(response => readApiJson<{ data: BotActivity }>(response))
+      .then(({ data }) => {
+        if (request.current !== id) return;
+        setSnapshot({ data, at: Date.now(), signal });
+        setLoadFailed(false);
+      })
+      .catch(() => { if (request.current === id) setLoadFailed(true); });
+  }, [busy, bot.id, signal]);
+
   useEffect(() => {
-    if (busy || (!open && !(home && count))) return;
-    const load = async () => {
-      const id = ++request.current;
-      try {
-        const { data } = await readApiJson<{ data: BotActivity }>(await api.bots.automations(bot.id));
-        if (request.current === id) setData(data);
-      } catch {
-        if (request.current === id) setError(t('failed'));
-      }
-    };
+    if (!open && !home) return;
+    const invalidate = () => { request.current++; };
     void load();
     const timer = open ? window.setInterval(load, 15000) : undefined;
-    return () => { request.current++; window.clearInterval(timer); };
-  }, [bot.id, open, home, unread?.latest, unread?.suggestionId, count, busy, t]);
+    return () => { invalidate(); window.clearInterval(timer); };
+  }, [open, home, load]);
+
+  // A silent check can roll forward without a notice. Approvals can also
+  // change sessions without changing count. Only revisit these on a new catalog tick.
+  useEffect(() => {
+    if (!home || open || !snapshot || snapshot.signal !== signal || snapshot.at >= activityAt) return;
+    if (approvals || snapshot.data.rules.some(rule => rule.enabled && rule.nextAt <= activityAt && rule.state !== 'paused')) {
+      void load();
+    }
+  }, [home, open, snapshot, signal, approvals, activityAt, load]);
 
   async function save(action: () => Promise<Response>, adding = false, draftText?: string) {
     if (busy) return;
@@ -78,7 +108,8 @@ export function BotAutomations({ bot, home, onOpen }: Props) {
     setError('');
     try {
       const { data } = await readApiJson<{ data: BotActivity }>(await action());
-      setData(data);
+      setSnapshot({ data, at: Date.now(), signal });
+      setLoadFailed(false);
       if (adding) setDraft(initial);
       refreshActivity();
       if (draftText) {
@@ -121,22 +152,27 @@ export function BotAutomations({ bot, home, onOpen }: Props) {
         <Zap />
         {(count > 0 || approvals > 0) && <span className="absolute right-0 top-0 size-2 rounded-full bg-primary" />}
       </Button>
-      {!!unread?.decisions && (
+      {home && bot.sessionId && (
+        <BotHomeStatus now={now} homeId={bot.sessionId} data={current ? data : undefined} summary={unread}
+          activeSessions={activeSessions} queuedSessions={queuedSessions} failed={loadFailed}
+          onRefresh={load} onOpen={onOpen} onManage={() => setOpen(true)} />
+      )}
+      {!home && !!unread?.decisions && (
         <button className="w-full truncate rounded-md bg-muted px-2 py-1 text-left text-xs font-medium" onClick={() => setOpen(true)}>
           {t('decision')} · {unread.decisions}
         </button>
       )}
-      {approvals > 0 && (
+      {!home && approvals > 0 && (
         <button className="w-full rounded-md bg-muted px-2 py-1 text-left text-xs font-medium" onClick={() => setOpen(true)}>
           {t('needs')} · {approvals}
         </button>
       )}
-      {home && suggestion && count > 0 && (
+      {home && current && suggestion && count > 0 && (
         <button className="w-full truncate rounded-md bg-muted px-2 py-2 text-left text-xs" onClick={() => setOpen(true)}>
           <strong>{bot.name} · {t('suggestions')}</strong> · {suggestion.title}
         </button>
       )}
-      {home && !suggestion && latest && count > 0 && (
+      {home && current && !suggestion && latest && count > 0 && (
         <div role="status" className="flex w-full items-center gap-1 rounded-md bg-muted px-2 text-xs">
           <button className="min-w-0 flex-1 truncate py-2 text-left" onClick={() => setOpen(true)}>
             <strong>{bot.name}</strong> · {noticeLabel(latest)} · {latest.message}
@@ -150,8 +186,8 @@ export function BotAutomations({ bot, home, onOpen }: Props) {
         <DialogContent aria-labelledby="automations-title"
           className="max-h-[90dvh] w-[calc(100%-2rem)] max-w-lg gap-3 overflow-y-auto p-5 text-sm">
           <DialogTitle id="automations-title" className="not-sr-only min-w-0 break-words pr-6 text-lg font-semibold">{t('title')} · {bot.name}</DialogTitle>
-          {error && <p role="alert" className="text-destructive">{error}</p>}
-          {data && (
+          {(error || loadFailed) && <p role="alert" className="text-destructive">{error || t('failed')}</p>}
+          {open && data && (
             <>
               {data.approvals.map((entry) => (
                 <Button key={entry.sessionId} variant="outline" className="min-w-0" onClick={() => navigate(entry.sessionId)}>
