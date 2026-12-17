@@ -17,13 +17,14 @@ function clock(hour: string, minute?: string, period?: string) {
   return h > 23 || m > 59 ? '' : String(h).padStart(2, '0') + ':' + String(m).padStart(2, '0');
 }
 
-// A leading time can filter existing schedules. Require a lookup verb as well
-// so requests to create a reminder or schedule another task still open review.
+// A leading time can filter existing schedules. Count reminders as lookup
+// targets only outside Korean delivery phrases and before English delivery verbs.
 function isScheduleLookup(input: string) {
-  if (/(예약|일정|스케줄|알림)/.test(input)
+  if (/(예약|일정|스케줄|알림(?!\s*으로|을\s*통해))/.test(input)
     && /(?:보여|알려|찾아|확인해|조회해|나열해)\s*(?:줘요?|주세요|주십시오)?[.!。]*$/.test(input)) return true;
-  return /^(?:please\s+)?(?:show|list|find|check|tell|look up)\b/i.test(input)
-    && /\b(?:schedules?|scheduled|reminders?|automations?)\b/i.test(input);
+  if (!/^(?:please\s+)?(?:show|list|find|check|tell|look up)\b/i.test(input)) return false;
+  const [lookup] = input.split(/\b(?:send|deliver|create|trigger|(?:and|then)\s+(?:post|issue|set))\b/i, 1);
+  return /\b(?:schedules?|scheduled|automations?)\b/i.test(input) || /\breminders?\b/i.test(lookup);
 }
 
 /** BotAutomations intercepts only a leading schedule followed by a request.

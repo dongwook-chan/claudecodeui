@@ -164,7 +164,57 @@ test('an unresolved bot list keeps the request in the composer until Home is kno
 });
 
 test.each([
+  {
+    text: '매일 오전 9시에 빌드 결과를 알림으로 알려줘',
+    prompt: '빌드 결과를 알림으로 알려줘',
+    kind: 'calendar',
+  },
+  {
+    text: 'Every 30 minutes check the build and send a reminder if it fails',
+    prompt: 'check the build and send a reminder if it fails',
+    kind: 'interval',
+  },
+])('reviews notification instructions before sending or queueing: $text', async ({ text, prompt, kind }) => {
+  const mounted = render(view());
+  const save = vi.mocked(api.bots.automate);
+  const queue = vi.spyOn(api.user, 'appendQueuedMessage');
+  const assertNoDispatch = () => {
+    assert.equal(send.mock.calls.length, 0);
+    assert.equal(queue.mock.calls.length, 0);
+  };
+
+  await submit(text);
+  assertNoDispatch();
+  assert.equal(save.mock.calls.length, 0);
+  const field = within(screen.getByRole('dialog')).getByLabelText('prompt') as HTMLTextAreaElement;
+  assert.equal(field.value, prompt);
+  fireEvent.change(field, { target: { value: 'edited' } });
+  assert.equal(field.value, 'edited');
+  fireEvent.click(screen.getByText('cancelReview'));
+  assert.equal(screen.queryByRole('dialog'), null);
+  assertNoDispatch();
+  assert.equal(save.mock.calls.length, 0);
+
+  mounted.rerender(view(bot, 'home', true));
+  await submit(text);
+  assertNoDispatch();
+  assert.equal(save.mock.calls.length, 0);
+  fireEvent.click(confirm());
+  await screen.findByText('saved');
+  assert.equal(save.mock.calls.length, 1);
+  const [id, draft] = save.mock.calls[0];
+  assert.equal(id, bot.id);
+  assert.equal(draft.homeSession, bot.sessionId);
+  assert.equal(draft.kind, kind);
+  assert.equal(draft.prompt, prompt);
+  assert.ok(within(screen.getByRole('dialog')).getByText(prompt));
+  assertNoDispatch();
+});
+
+test.each([
   '내일 오후 3시에 예약된 작업 목록 보여줘',
+  '매일 오전 9시에 내 알림 목록 알려줘',
+  'Every 30 minutes check my reminders',
   'Every Monday at 9 am show me my scheduled tasks',
 ])('an existing schedule lookup sends one unchanged Home message: %s', async text => {
   render(view());
