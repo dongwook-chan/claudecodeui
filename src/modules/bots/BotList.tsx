@@ -44,7 +44,18 @@ export function BotList({ selectedPath, search = '', projects = [], onOpen }: Bo
     }, 30000);
     return () => window.clearInterval(timer);
   }, [refreshBots]);
-  const visible = bots?.filter((bot) => bot.name.toLowerCase().includes(search.trim().toLowerCase()));
+  const term = search.trim().toLowerCase();
+  const activityByBot = new Map(activity.map((item) => [item.botId, item]));
+  const visible = bots?.flatMap((bot) => {
+    const summary = activityByBot.get(bot.id);
+    const allWorkers = summary?.workers ?? [];
+    const workerSearch = bot.name.toLowerCase().includes(term) ? '' : term;
+    const workers = workerSearch
+      ? allWorkers.filter(({ title }) => title.toLowerCase().includes(workerSearch))
+      : allWorkers;
+    if (workerSearch && !workers.length) return [];
+    return [{ bot, summary, workers, workerSearch }];
+  });
   // Project filtering stays local to the settings dialog.
   const [query, setQuery] = useState('');
   // The draft keeps edits local until the user explicitly saves them.
@@ -150,9 +161,7 @@ export function BotList({ selectedPath, search = '', projects = [], onOpen }: Bo
         {bots?.length ? t('noResults') : t('empty')}
       </p>}
       {error && !draft && <p role="alert" className="px-2 text-xs text-destructive">{error}</p>}
-      {visible?.map((bot) => {
-        const summary = activity.find((item) => item.botId === bot.id);
-        const workers = summary?.workers ?? [];
+      {visible?.map(({ bot, summary, workers, workerSearch }) => {
         const reviewCount = workers.filter(({ status }) => status === 'error').length;
         return (
           <div key={bot.id}>
@@ -172,7 +181,7 @@ export function BotList({ selectedPath, search = '', projects = [], onOpen }: Bo
                 onClick={() => openSettings(bot)}><Settings2 /></Button>
             </div>
             {workers.length > 0 && (
-              <details className="ml-6 text-xs">
+              <details key={workerSearch} open={Boolean(workerSearch)} className="ml-6 text-xs">
                 <summary className="cursor-pointer py-1 text-muted-foreground">
                   {t('workers')} · {workers.length}
                   {reviewCount > 0 && ` · ${t('workerReviewCount', { count: reviewCount })}`}

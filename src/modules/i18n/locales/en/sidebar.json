@@ -19,7 +19,7 @@
     "confirm": "Remove",
     "start": "Create and open chat",
     "failed": "Could not load bots.",
-    "search": "Search bots…",
+    "search": "Bot name or worker title…",
     "empty": "Create a bot to give it a role and a Home Chat.",
     "noResults": "No matching bots.",
     "projects": "Linked projects (optional)",
