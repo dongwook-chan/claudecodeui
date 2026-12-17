@@ -162,7 +162,8 @@ export function BotList({ selectedPath, search = '', projects = [], onOpen }: Bo
       </p>}
       {error && !draft && <p role="alert" className="px-2 text-xs text-destructive">{error}</p>}
       {visible?.map(({ bot, summary, workers, workerSearch }) => {
-        const reviewCount = workers.filter(({ status }) => status === 'error').length;
+        const needsYou = workers.filter(({ status }) => status === 'decision' || status === 'approval').length;
+        const running = workers.filter(({ status }) => status === 'running').length;
         return (
           <div key={bot.id}>
             <div className="flex items-center gap-1 rounded-md hover:bg-accent/50 has-[[aria-current=page]]:bg-accent">
@@ -184,7 +185,8 @@ export function BotList({ selectedPath, search = '', projects = [], onOpen }: Bo
               <details key={workerSearch} open={Boolean(workerSearch)} className="ml-6 text-xs">
                 <summary className="cursor-pointer py-1 text-muted-foreground">
                   {t('workers')} · {workers.length}
-                  {reviewCount > 0 && ` · ${t('workerReviewCount', { count: reviewCount })}`}
+                  {needsYou > 0 && ` · ${t('workerNeedsYouCount', { count: needsYou })}`}
+                  {running > 0 && ` · ${t('workerRunningCount', { count: running })}`}
                 </summary>
                 {workers.map(({ sessionId, title, status }) => (
                   <button key={sessionId} className="block w-full truncate rounded-md px-2 py-2 text-left hover:bg-accent"

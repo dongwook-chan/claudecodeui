@@ -37,9 +37,10 @@
     "agentDefault": "Agent default",
     "defaultsHint": "Used for new chats only. You can change the model and effort in each chat.",
     "modelsFailed": "Could not load models. You can still use the agent default.",
-    "workerStatus": {"running": "Running", "sent": "Finished", "error": "Needs review", "decision": "Awaiting reply"},
+    "workerStatus": {"running": "Running", "sent": "Finished", "error": "Failed", "stopped": "Stopped", "approval": "Awaiting approval", "decision": "Awaiting reply"},
     "workers": "Workers",
-    "workerReviewCount": "Needs review ({{count}})",
+    "workerNeedsYouCount": "{{count}} needs you",
+    "workerRunningCount": "{{count}} running",
     "importProfile": {
       "label": "Import role or memory",
       "hint": "Choose SOUL.md or MEMORY.md, or both. Review the text for secrets and unsafe instructions. Applying replaces only the selected fields.",

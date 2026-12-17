@@ -205,7 +205,7 @@ test('suggestions can be previewed and dismissed without sending a chat', async 
 test('worker title search expands matching sessions and restores full counts for bot names and blank searches', async () => {
   const workers = [
     { sessionId: 'follow-up', title: 'Fix C-P02 retry', status: 'sent' },
-    { sessionId: 'unrelated', title: 'Review C-P03', status: 'error' },
+    { sessionId: 'unrelated', title: 'Review C-P03', status: 'decision' },
     { sessionId: 'original', title: 'Start c-p02', status: 'error' },
   ];
   vi.spyOn(api.bots, 'list').mockResolvedValue(ok([bot]));
@@ -214,12 +214,12 @@ test('worker title search expands matching sessions and restores full counts for
   const open = vi.fn();
   const list = (search: string) => <BotCatalogProvider><BotList search={search} onOpen={open} /></BotCatalogProvider>;
   const { rerender } = render(list(''));
-  const fullCount = 'workers · 3 · workerReviewCount 2';
+  const fullCount = 'workers · 3 · workerNeedsYouCount 1';
   const initial = (await screen.findByText(fullCount)).closest('details');
   assert.ok(initial && !initial.open);
 
   rerender(list('  C-p02  '));
-  const summary = screen.getByText('workers · 2 · workerReviewCount 1');
+  const summary = screen.getByText('workers · 2');
   const matches = summary.closest('details');
   assert.ok(matches?.open);
   assert.ok(screen.getByText(bot.name));
@@ -228,7 +228,7 @@ test('worker title search expands matching sessions and restores full counts for
     [workers[0].title, workers[2].title]);
   fireEvent.click(summary);
   rerender(list('c-P02'));
-  assert.equal(screen.getByText('workers · 2 · workerReviewCount 1').closest('details')?.open, false);
+  assert.equal(screen.getByText('workers · 2').closest('details')?.open, false);
   fireEvent.click(summary);
   assert.ok(matches.open);
   assert.deepEqual(open.mock.calls, []);
@@ -272,7 +272,7 @@ test('identical worker titles keep separate session IDs across bots in catalog o
   ]));
   const open = vi.fn();
   const { container } = render(<BotCatalogProvider><BotList search="p02" onOpen={open} /></BotCatalogProvider>);
-  await screen.findByText('workers · 2 · workerReviewCount 1');
+  await screen.findByText('workers · 2');
   assert.equal(screen.queryByText('Writer'), null);
   const groups = Array.from(container.querySelectorAll('details'));
   assert.deepEqual(groups.map((group) => group.open), [true, true]);
@@ -284,7 +284,7 @@ test('identical worker titles keep separate session IDs across bots in catalog o
   assert.deepEqual(open.mock.calls, [['a1'], ['a2'], ['b1']]);
 });
 
-test('a collapsed worker summary shows three errors among ten workers without marking the bot unread', async () => {
+test('failed workers remain individually accessible without an attention count or unread badge', async () => {
   const workers = Array.from({ length: 10 }, (_, index) => ({
     sessionId: `work-${index}`, title: `Task ${index}`, status: index < 7 ? 'sent' : 'error',
   }));
@@ -296,7 +296,7 @@ test('a collapsed worker summary shows three errors among ten workers without ma
   const summary = await screen.findByText(/^workers · 10/, { selector: 'summary' });
   const details = summary.closest('details');
   assert.ok(details && !details.open);
-  assert.equal(summary.textContent, 'workers · 10 · workerReviewCount 3');
+  assert.equal(summary.textContent, 'workers · 10');
   assert.equal(screen.queryByLabelText('automation.unread'), null);
 
   fireEvent.click(summary);
@@ -307,22 +307,23 @@ test('a collapsed worker summary shows three errors among ten workers without ma
   assert.deepEqual(open.mock.calls, [['work-7']]);
 });
 
-test('only errors count per bot, independently of unread messages and approvals', async () => {
+test('only visible requests and running workers count, independently of bot-wide approvals and unread items', async () => {
   const other = { ...bot, id: 'b', name: 'Planner' };
   const empty = { ...bot, id: 'c', name: 'Writer' };
-  const workers = ['running', 'sent', 'decision', undefined, 'unknown'].map((status, index) => ({
+  const workers = ['running', 'sent', 'decision', 'stopped', undefined, 'unknown'].map((status, index) => ({
     sessionId: `work-${index}`, title: `Task ${index}`, status,
   }));
   vi.spyOn(api.bots, 'list').mockResolvedValue(ok([bot, other, empty]));
   vi.mocked(api.bots.activity).mockImplementation(async () => ok([
     { botId: other.id, unread: 0, approvals: 2, workers },
-    { botId: bot.id, unread: 3, approvals: 0, workers: [...workers, { sessionId: 'extra', title: 'Extra', status: 'error' }] },
+    { botId: bot.id, unread: 3, approvals: 0, workers: [...workers, { sessionId: 'extra', title: 'Extra', status: 'approval' }] },
     { botId: empty.id, unread: 0, approvals: 0, workers: [] },
   ]));
   const { container } = render(<BotCatalogProvider><BotList onOpen={vi.fn()} /></BotCatalogProvider>);
-  await screen.findByText(/^workers · 6/);
+  await screen.findByText(/^workers · 7/);
   assert.deepEqual(Array.from(container.querySelectorAll('details > summary'), (row) => row.textContent),
-    ['workers · 6 · workerReviewCount 1', 'workers · 5']);
+    ['workers · 7 · workerNeedsYouCount 2 · workerRunningCount 1',
+      'workers · 6 · workerNeedsYouCount 1 · workerRunningCount 1']);
   assert.equal(screen.getAllByLabelText('automation.unread').length, 2);
 });
 

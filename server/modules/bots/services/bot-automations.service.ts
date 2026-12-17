@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { getConnection, projectsDb, sessionsDb } from '@/modules/database/index.js';
+import { codexWorkerOutcomes } from '@/modules/providers/index.js';
 import { chatRunRegistry, onRunSettled, runDetachedChatTurn, type ProviderRuntimeGateway } from '@/modules/websocket/index.js';
 import { AppError } from '@/shared/index.js';
 
@@ -50,18 +51,26 @@ let runningRuntime: ProviderRuntimeGateway | undefined;
 function sessionSummary(bot: string) {
   const home = path.join(os.homedir(), '.cloudcli-bots', bot);
   const sessions = getConnection().prepare(`SELECT session_id AS sessionId, COALESCE(custom_name, '') AS title,
-    s.project_path <> ? AS worker, CASE
+    s.project_path <> ? AS worker,
+      CASE WHEN s.provider = 'codex' AND a.state = 'error' THEN s.provider_session_id END AS threadId, CASE
       WHEN EXISTS (SELECT 1 FROM bot_notices n WHERE n.worker_session = s.session_id
         AND n.bot_id = a.bot_id AND n.kind = 'decision' AND n.dismissed = 0) THEN 'decision'
+      WHEN a.state = 'interrupted' THEN 'stopped'
       WHEN a.state IN ('running', 'sent') THEN a.state ELSE 'error' END AS status
     FROM sessions s LEFT JOIN bot_automations a ON a.worker_session = s.session_id AND a.bot_id = ?
     WHERE s.isArchived = 0 AND (s.project_path = ? OR a.id IS NOT NULL) ORDER BY s.updated_at DESC`)
-    .all(home, bot, home) as { sessionId: string; title: string; worker: number; status: string }[];
+    .all(home, bot, home) as { sessionId: string; title: string; worker: number; threadId: string | null; status: string }[];
+  const outcomes = codexWorkerOutcomes(sessions.flatMap(({ worker, threadId }) => worker && threadId ? [threadId] : []));
   const workers = [];
   const approvals = [];
-  for (const { sessionId, title, worker, status } of sessions) {
-    if (worker) workers.push({ sessionId, title, status: chatRunRegistry.isProcessing(sessionId) ? 'running' : status });
-    if (runningRuntime?.getPendingApprovalsForSession(sessionId).length) approvals.push({ sessionId, title });
+  for (const { sessionId, title, worker, threadId, status } of sessions) {
+    const approval = runningRuntime?.getPendingApprovalsForSession(sessionId).length;
+    if (approval) approvals.push({ sessionId, title });
+    if (!worker) continue;
+    let current = (status === 'error' && threadId && outcomes.get(threadId)) || status;
+    if (chatRunRegistry.isProcessing(sessionId) && status !== 'decision') current = 'running';
+    if (approval) current = 'approval';
+    workers.push({ sessionId, title, status: current });
   }
   return { workers, approvals };
 }
@@ -81,8 +90,13 @@ function list(user: number, bot: string) {
     const row = projectsDb.getProjectById(id);
     return row && !row.isArchived ? [{ id, name: row.custom_project_name || path.basename(row.project_path) }] : [];
   });
+  const { workers, approvals } = sessionSummary(bot);
+  const statuses = new Map(workers.map(({ sessionId, status }) => [sessionId, status]));
+  for (const rule of rules as { workerSession: string | null; workerStatus?: string }[]) {
+    if (rule.workerSession) rule.workerStatus = statuses.get(rule.workerSession);
+  }
   const look = (rules as { id: string; kind: string }[]).find((rule) => rule.kind === 'look');
-  return { rules, notices, projects, approvals: sessionSummary(bot).approvals, suggestions: botLook.pending(bot),
+  return { rules, notices, projects, approvals, suggestions: botLook.pending(bot),
     connections: botLook.connections(user), sources: look ? botLook.options(look.id) : null };
 }
 

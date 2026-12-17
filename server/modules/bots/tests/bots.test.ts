@@ -358,6 +358,10 @@ test('bot homes survive restarts and fresh chats without overwriting edits or de
     try {
       const inbox = await call<{ approvals: Array<{ sessionId: string }> }>('GET', endpoint);
       assert.deepEqual(inbox.approvals.map((entry) => entry.sessionId), [workerId]);
+      const activity = await call<Array<{ workers: unknown[] }>>('GET', '/activity');
+      assert.deepEqual(activity.flatMap(row => row.workers), [
+        { sessionId: workerId, title: 'QA · Review A', status: 'approval' },
+      ]);
     } finally {
       stopBotAutomations();
     }
@@ -377,7 +381,7 @@ test('bot homes survive restarts and fresh chats without overwriting edits or de
     assert.deepEqual((await results()).map(item => [item.message, item.workerTitle, item.workerSession]), [
       ['Done', 'QA · Review B', otherId], ['Done', 'QA · Review A', workerId],
     ]);
-    const workers = async () => (await call<Array<{ workers: unknown[] }>>('GET', '/activity')).flatMap(row => row.workers);
+    const workers = async () => (await call<Array<{ workers: { sessionId: string; status: string }[] }>>('GET', '/activity')).flatMap(row => row.workers);
     assert.deepEqual(await workers(), [{ sessionId: otherId, title: 'QA · Review B', status: 'sent' }]);
     assert.deepEqual(await call('GET', '/activity', undefined, 200, owner + 1), []);
     sessionsDb.updateSessionIsArchived(otherId, true);
@@ -408,6 +412,10 @@ test('bot homes survive restarts and fresh chats without overwriting edits or de
     for (const rule of [other, failed, incomplete]) {
       await call('PUT', endpoint + '/' + rule.id, { action: 'run' }, 400);
     }
+    assert.deepEqual((await workers()).sort((a, b) => a.status.localeCompare(b.status)), [
+      { sessionId: failedId, title: 'QA · Review C', status: 'error' },
+      { sessionId: otherId, title: 'QA · Review B', status: 'stopped' },
+    ]);
     const acknowledged = (await failures())[0].id;
     await call('POST', url + '/notices/' + acknowledged + '/dismiss', {});
     assert.equal((await failures()).find(item => item.id === acknowledged)?.dismissed, 1);
@@ -424,6 +432,8 @@ test('bot homes survive restarts and fresh chats without overwriting edits or de
       });
       const session = (await list()).rules[0].workerSession;
       assert.ok(session);
+      assert.ok((await workers()).some(entry => entry.sessionId === session
+        && entry.status === 'decision'));
       workspaces.push(sessionsDb.getSessionById(session)!.project_path!);
       await control(next.id, 'remove');
     }

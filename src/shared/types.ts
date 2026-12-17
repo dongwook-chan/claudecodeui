@@ -2196,6 +2196,9 @@ export type BotTrigger = {
   proactive: boolean;
 };
 
+/** Current worker activity for the sidebar and automation cards, independent of dispatch history. */
+export type BotWorkerStatus = 'running' | 'decision' | 'approval' | 'sent' | 'error' | 'stopped';
+
 /** Scheduler status and the most recent messages visible to this bot's owner. */
 export type BotActivity = {
   connections: { slack: boolean; linear: boolean };
@@ -2206,7 +2209,7 @@ export type BotActivity = {
   rules: Array<Omit<BotTrigger, 'proactive'> & {
     id: string; enabled: number; proactive: number; nextAt: number;
     lastAt: number | null; state: string; detail: string | null;
-    workerSession: string | null; schedule: string | null;
+    workerSession: string | null; workerStatus?: BotWorkerStatus; schedule: string | null;
   }>;
   notices: Array<{
     id: string; kind: string; message: string; createdAt: number; dismissed: number; reviewable: number; applied: number;
@@ -2217,7 +2220,7 @@ export type BotActivity = {
 /** Sidebar summary shared by the catalog and the open chat. */
 export type BotUnread = {
   botId: string; unread: number; latest: number; suggestionId?: string; approvals: number; decisions?: number;
-  workers?: Array<{ sessionId: string; title: string; status?: 'running' | 'decision' | 'sent' | 'error' }>;
+  workers?: Array<{ sessionId: string; title: string; status?: BotWorkerStatus }>;
 };
 
 /** One session in a bot's folder. Side chats never replace the primary Home Chat. */

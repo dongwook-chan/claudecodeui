@@ -24,6 +24,7 @@ const format = (time: number) => new Date(time).toLocaleString();
 /** Bot chat controls, including a compact Home Chat inbox for unsolicited messages. */
 export function BotAutomations({ bot, home, onOpen }: Props) {
   const { t } = useTranslation('sidebar', { keyPrefix: 'bots.automation' });
+  const { t: workerStatus } = useTranslation('sidebar', { keyPrefix: 'bots.workerStatus' });
   const { activity, refreshActivity } = useBotCatalog();
   const { insertComposerText } = usePaletteOps();
   const unread = activity.find((item) => item.botId === bot.id);
@@ -45,6 +46,11 @@ export function BotAutomations({ bot, home, onOpen }: Props) {
   const [expanded, setExpanded] = useState(false);
   const suggestion = data?.suggestions?.[0];
   const decisions = data?.notices.filter((notice) => notice.kind === 'decision' && !notice.dismissed) ?? [];
+  const statuses = new Map(data?.rules.filter(rule => rule.workerSession).map(rule => [rule.workerSession, rule.workerStatus]));
+  function noticeLabel(item: BotActivity['notices'][number]) {
+    const current = item.kind === 'workerFailure' && item.workerSession && statuses.get(item.workerSession);
+    return current ? workerStatus(current) : t(item.kind);
+  }
   const notices = data?.notices.filter((notice) => notice.kind !== 'decision') ?? [];
   const latest = notices.find((notice) => !notice.dismissed);
   const supported = ['claude', 'codex'].includes(bot.provider);
@@ -133,7 +139,7 @@ export function BotAutomations({ bot, home, onOpen }: Props) {
       {home && !suggestion && latest && count > 0 && (
         <div role="status" className="flex w-full items-center gap-1 rounded-md bg-muted px-2 text-xs">
           <button className="min-w-0 flex-1 truncate py-2 text-left" onClick={() => setOpen(true)}>
-            <strong>{bot.name}</strong> · {t(latest.kind)} · {latest.message}
+            <strong>{bot.name}</strong> · {noticeLabel(latest)} · {latest.message}
           </button>
           {latest.kind === 'look' && <Button size="sm" variant="ghost" onClick={() => reply(latest.message)}>{t('reply')}</Button>}
           <Button size="icon" variant="ghost" className="size-7" aria-label={t('dismiss')} disabled={busy}
@@ -204,7 +210,7 @@ export function BotAutomations({ bot, home, onOpen }: Props) {
                 <section className="max-h-52 space-y-2 overflow-y-auto">
                   {notices.map((item) => (
                     <article key={item.id} className="rounded-md bg-muted p-3">
-                      <div className="text-xs text-muted-foreground">{t(item.kind)} · {format(item.createdAt)}</div>
+                      <div className="text-xs text-muted-foreground">{noticeLabel(item)} · {format(item.createdAt)}</div>
                       {item.workerTitle && <p className="break-words font-medium">{item.workerTitle}</p>}
                       <p className="mt-1 whitespace-pre-wrap break-words">{item.message}</p>
                       {item.kind === 'workerFailure' && !item.workerSession && (
@@ -244,7 +250,9 @@ export function BotAutomations({ bot, home, onOpen }: Props) {
                   )}
                   {rule.schedule && <p className="text-xs text-muted-foreground">{describeSchedule(rule.schedule)}</p>}
                   <p className="break-words">{rule.prompt}</p>
-                  <div className="text-xs text-muted-foreground">{t(rule.kind === 'worker' && rule.state === 'sent' ? 'finished' : 'state.' + rule.state)}
+                  <div className="text-xs text-muted-foreground">{rule.workerStatus
+                      ? workerStatus(rule.workerStatus)
+                      : t(rule.kind === 'worker' && rule.state === 'sent' ? 'finished' : 'state.' + rule.state)}
                     {rule.lastAt && ' · ' + format(rule.lastAt)}</div>
                   {!!rule.enabled && <p className="text-xs">{t('next')} · {format(rule.nextAt)}</p>}
                   {rule.detail && <p className="whitespace-pre-wrap break-words text-xs">{rule.detail}</p>}

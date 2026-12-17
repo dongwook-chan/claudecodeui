@@ -66,3 +66,18 @@ test('decisions remain separate from tool approvals and only the selected questi
   fireEvent.click(screen.getByRole('button', { name: 'answerWorker' }));
   assert.deepEqual(open.mock.calls, [['worker-B']]);
 });
+
+test('a recovered worker shows its current outcome in the inbox and automation card', async () => {
+  const bot: BotSummary = { id: 'a', name: 'QA', homePath: '/bot', sessionId: 'home', provider: 'codex', model: '', effort: '' };
+  const data = {
+    approvals: [], projects: [],
+    rules: [{ id: 'a', kind: 'worker', workerSession: 'one', workerStatus: 'sent', state: 'error', prompt: 'Check' }],
+    notices: [{ id: 'b', kind: 'workerFailure', workerSession: 'one', message: 'Check', createdAt: 1, dismissed: 0 }],
+  };
+  vi.spyOn(api.bots, 'automations').mockImplementation(async () => Response.json({ success: true, data }));
+  render(<BotAutomations bot={bot} home onOpen={vi.fn()} />);
+  fireEvent.click(screen.getByRole('button', { name: 'title' }));
+  await screen.findByText(/^sent ·/);
+  assert.ok(screen.getByText('sent'));
+  assert.equal(screen.queryByText(/workerFailure|state.error/), null);
+});
