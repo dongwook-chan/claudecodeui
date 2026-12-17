@@ -50,13 +50,17 @@ let runningRuntime: ProviderRuntimeGateway | undefined;
 function sessionSummary(bot: string) {
   const home = path.join(os.homedir(), '.cloudcli-bots', bot);
   const sessions = getConnection().prepare(`SELECT session_id AS sessionId, COALESCE(custom_name, '') AS title,
-    project_path <> ? AS worker FROM sessions WHERE isArchived = 0 AND (project_path = ? OR session_id IN
-      (SELECT worker_session FROM bot_automations WHERE bot_id = ?)) ORDER BY updated_at DESC`)
-    .all(home, home, bot) as { sessionId: string; title: string; worker: number }[];
+    s.project_path <> ? AS worker, CASE
+      WHEN EXISTS (SELECT 1 FROM bot_notices n WHERE n.worker_session = s.session_id
+        AND n.bot_id = a.bot_id AND n.kind = 'decision' AND n.dismissed = 0) THEN 'decision'
+      WHEN a.state IN ('running', 'sent') THEN a.state ELSE 'error' END AS status
+    FROM sessions s LEFT JOIN bot_automations a ON a.worker_session = s.session_id AND a.bot_id = ?
+    WHERE s.isArchived = 0 AND (s.project_path = ? OR a.id IS NOT NULL) ORDER BY s.updated_at DESC`)
+    .all(home, bot, home) as { sessionId: string; title: string; worker: number; status: string }[];
   const workers = [];
   const approvals = [];
-  for (const { sessionId, title, worker } of sessions) {
-    if (worker) workers.push({ sessionId, title });
+  for (const { sessionId, title, worker, status } of sessions) {
+    if (worker) workers.push({ sessionId, title, status: chatRunRegistry.isProcessing(sessionId) ? 'running' : status });
     if (runningRuntime?.getPendingApprovalsForSession(sessionId).length) approvals.push({ sessionId, title });
   }
   return { workers, approvals };
