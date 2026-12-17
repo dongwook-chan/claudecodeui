@@ -119,6 +119,18 @@
       "briefingRole": "Summarize changes since the last update. Lead with decisions needed, then list verified progress, risks, and links to sources."
     },
     "automation": {
+      "unavailable": "Nothing was sent. Wait for the bot list to load, then check your Home Chat and try again.",
+      "destination": "Results appear in the current Home Chat for {{name}}",
+      "reviewTitle": "Review schedule",
+      "target": "Bot and destination Home Chat",
+      "zone": "Time zone",
+      "runAt": "Run at",
+      "fixTime": "Choose a future date and time or a valid repeat schedule.",
+      "cancelReview": "Cancel",
+      "confirm": "Save schedule",
+      "saved": "Saved to {{name}}’s Home Chat automations.",
+      "changed": "The selected Home Chat changed. Select the destination again.",
+      "textOnly": "Scheduled tasks use only the text. Attachments stay in the composer.",
       "decision": "Needs you · Decisions",
       "answerWorker": "Reply in worker",
       "resolve": "Mark resolved",

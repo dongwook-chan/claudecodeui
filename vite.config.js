@@ -31,6 +31,7 @@ export default defineConfig(({ mode }) => {
     },
     resolve: {
       alias: {
+        '@common': fileURLToPath(new URL('./shared', import.meta.url)),
         '@': fileURLToPath(new URL('./src', import.meta.url))
       }
     },

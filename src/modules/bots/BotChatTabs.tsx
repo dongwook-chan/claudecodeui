@@ -87,7 +87,7 @@ function ChatStrip({ bot, session, onOpen, onRefresh }: Props & { bot: BotSummar
       </div>
       <Button variant="ghost" size="icon" className="size-8 shrink-0" aria-label={t('side')} title={t('side')}
         onClick={() => { setError(''); setDraft({ title: '', provider: bot.provider }); }}><Plus /></Button>
-      <BotAutomations key={bot.sessionId} bot={bot} home={session.id === bot.sessionId} onOpen={onOpen}
+      <BotAutomations key={session.id + '/' + bot.sessionId} bot={bot} home={session.id === bot.sessionId} onOpen={onOpen}
         activeSessions={activeSessions} queuedSessions={queuedSessions} />
       {error && !draft && <span role="alert" className="text-xs text-destructive">{error}</span>}
       <Dialog open={!!draft} onOpenChange={(open) => { if (!open && !busy) { setDraft(null); setError(''); } }}>

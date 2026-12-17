@@ -12,6 +12,7 @@ import type {
 import { useDropzone } from 'react-dropzone';
 import { useTranslation } from 'react-i18next';
 
+import { useBotCatalog } from '@/modules/bots';
 import { api, ApiRequestError } from '@/shared/api';
 import {
   MAX_CHAT_ATTACHMENT_COUNT,
@@ -268,6 +269,7 @@ export function useChatComposerState({
   routeSessionId = null,
 }: UseChatComposerStateArgs) {
   const { t } = useTranslation('chat');
+  const { reviewSchedule } = useBotCatalog();
   // The composer text together with the chat scope it belongs to. They are one
   // state rather than a value plus a ref because they have to move in lockstep:
   // on a session switch there is one commit where the scope has already changed
@@ -1244,6 +1246,22 @@ export function useChatComposerState({
         }
       }
 
+      // Review before queueing, uploading or sending a turn. A replay or an
+      // edit of an existing turn must keep its original semantics.
+      if (!queuedSubmission && !editingAnchorId && !submitOptions?.skipCommandInterception && selectedSession) {
+        const result = reviewSchedule(selectedProject.fullPath, selectedSession.id, currentInput, currentAttachments.length > 0);
+        if (result === 'unavailable') {
+          setSendErrorState({ scope: draftScope ?? '', message: t('sidebar:bots.automation.unavailable') });
+          return;
+        }
+        if (result === 'opened') {
+          setSendErrorState(null);
+          setInput('');
+          return;
+        }
+        if (result === 'blocked') return;
+      }
+
       // A turn is already in flight: stash this message instead of sending it.
       // Upload attached files now so the queued record contains durable image
       // descriptors that can be sent even if another session is open later.
@@ -1593,6 +1611,7 @@ export function useChatComposerState({
       currentSessionId,
       draftScope,
       editingAnchorId,
+      reviewSchedule,
       executeCommand,
       isLoading,
       onSessionProcessing,

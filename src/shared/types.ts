@@ -2180,6 +2180,9 @@ export type BotSummary = BotModelChoice & { id: string; name: string; provider: 
 /** User-configured task or read-only check for a bot's current Home Chat. */
 export type BotTrigger = {
   kind: 'once' | 'interval' | 'commit' | 'look' | 'calendar' | 'memory' | 'worker';
+  /** Home reviews reuse the same id on retry and bind the save to the confirmed Home. */
+  draftId?: string;
+  homeSession?: string | null;
   time?: string;
   days?: number[];
   zone?: string;

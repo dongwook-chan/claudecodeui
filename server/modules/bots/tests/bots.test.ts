@@ -191,6 +191,17 @@ test('bot homes survive restarts and fresh chats without overwriting edits or de
     await call('GET', endpoint, undefined, 404, owner + 1);
     await call('POST', endpoint, { kind: 'interval', prompt: 'Wait', minutes: 1 }, 400);
     await call('POST', endpoint, { kind: 'once', prompt: 'Wait', at: 1 }, 400);
+    const homeDraft = { draftId: 'a'.repeat(32), homeSession: restored.sessionId, kind: 'interval', minutes: 30, prompt: 'Check' };
+    await call('POST', endpoint, { ...homeDraft, homeSession: 'stale' }, 400);
+    await call('POST', endpoint, { ...homeDraft, kind: 'worker' }, 400);
+    assert.deepEqual((await list()).rules, []);
+    const saved = await add(homeDraft);
+    assert.equal(saved.rules.length, 1);
+    assert.deepEqual((await add(homeDraft)).rules, saved.rules);
+    await call('POST', endpoint, { ...homeDraft, minutes: 45 }, 400);
+    assert.deepEqual((await list()).rules, saved.rules);
+    assert.deepEqual(sends, []);
+    await control(saved.rules[0].id, 'remove');
     const at = Date.now() + 10000;
     const once = (await add({ kind: 'once', at })).rules[0];
     await call('PUT', endpoint + '/' + once.id, { action: 'run' }, 404, owner + 1);

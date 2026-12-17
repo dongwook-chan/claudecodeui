@@ -1,13 +1,26 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode, type SetStateAction } from 'react';
+import { useCallback, useEffect, useRef, useState, type ContextType, type ReactNode, type SetStateAction } from 'react';
 
 import { BotCatalog } from '@/modules/bots/context/useBotCatalog';
+import { parseHomeSchedule } from '@/modules/bots/utils/homeSchedule';
 import { api, readApiJson } from '@/shared/api';
 import type { BotSummary, BotUnread } from '@/shared/types';
 
 /** Workspace and sidebar share one list so removing a bot immediately restores its ordinary project. */
 export function BotCatalogProvider({ children }: { children: ReactNode }) {
+  // Only the mounted Home registers a local composer action, scoped to this workspace.
+  const reviewer = useRef<ContextType<typeof BotCatalog>['reviewSchedule'] | null>(null);
+  const registerReview = useCallback<ContextType<typeof BotCatalog>['registerReview']>(review => {
+    reviewer.current = review;
+    return () => { if (reviewer.current === review) reviewer.current = null; };
+  }, []);
   // Only summaries are loaded here. Roles and memory stay on the server until settings are opened.
   const [bots, updateBots] = useState<BotSummary[] | null>(null);
+  const reviewSchedule = useCallback<ContextType<typeof BotCatalog>['reviewSchedule']>((path, session, text, attachments) => {
+    if (reviewer.current) return reviewer.current(path, session, text, attachments);
+    // On initial load the composer can become interactive before the bot list.
+    if (!bots && parseHomeSchedule(text, Date.now(), Intl.DateTimeFormat().resolvedOptions().timeZone)) return 'unavailable';
+    return 'chat';
+  }, [bots]);
   // A failed lookup must leave regular projects accessible.
   const [failed, setFailed] = useState(false);
   // Share overlapping requests. A local edit or unmount invalidates any older response.
@@ -78,5 +91,5 @@ export function BotCatalogProvider({ children }: { children: ReactNode }) {
     };
   }, [hasBots, revision]);
   const refreshActivity = () => refresh((n) => n + 1);
-  return <BotCatalog.Provider value={{ bots, setBots, refreshBots, failed, activity: hasBots ? activity : [], activityAt, refreshActivity }}>{children}</BotCatalog.Provider>;
+  return <BotCatalog.Provider value={{ registerReview, reviewSchedule, bots, setBots, refreshBots, failed, activity: hasBots ? activity : [], activityAt, refreshActivity }}>{children}</BotCatalog.Provider>;
 }

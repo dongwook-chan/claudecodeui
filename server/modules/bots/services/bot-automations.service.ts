@@ -164,6 +164,23 @@ function create(user: number, bot: string, input: Record<string, unknown>) {
     invalid('Proactive suggestions require a Claude or Codex Home Chat.');
   }
   if (kind === 'commit' && !profile.projectIds.length) invalid('Link a Git project in bot settings first.');
+  // A lost response may be retried from the same Home review. Scope its key
+  // to this owner and reuse the primary key so a retry cannot insert twice.
+  let id: string = randomUUID();
+  if (input.draftId !== undefined) {
+    if (typeof input.draftId !== 'string' || !/^[a-f0-9]{32}$/.test(input.draftId) ||
+      !profile.sessionId || input.homeSession !== profile.sessionId ||
+      (kind !== 'once' && kind !== 'calendar' && kind !== 'interval')) invalid('Check the target Home Chat.');
+    id = digest(JSON.stringify([user, input.draftId]));
+    const existing = getConnection().prepare('SELECT * FROM bot_automations WHERE id = ?').get(id) as Rule | undefined;
+    if (existing) {
+      if (existing.bot_id !== bot || existing.kind !== kind || existing.prompt !== prompt.trim() ||
+        existing.minutes !== minutes || existing.schedule !== schedule || (kind === 'once' && existing.next_at !== input.at)) {
+        invalid('This draft was already saved. Check the automation list.');
+      }
+      return list(user, bot);
+    }
+  }
   const now = Date.now();
   const next = schedule ? nextCalendarRun(schedule, now) : kind === 'once' ? input.at : kind === 'interval' ? now + minutes * 60000 : now;
   if (typeof next !== 'number' || !Number.isSafeInteger(next) || next < now || next > 8640000000000000) {
@@ -176,7 +193,6 @@ function create(user: number, bot: string, input: Record<string, unknown>) {
   if (kind === 'memory' && db.prepare("SELECT 1 FROM bot_automations WHERE bot_id = ? AND kind = 'memory'").get(bot)) {
     invalid('This bot already has a memory rule.');
   }
-  const id = randomUUID();
   db.transaction(() => {
     db.prepare(`INSERT INTO bot_automations (id, bot_id, kind, prompt, minutes, proactive, next_at, project_id, schedule)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(id, bot, kind, prompt.trim(), minutes, Number(proactive), next, projectId, schedule);

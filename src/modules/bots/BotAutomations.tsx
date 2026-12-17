@@ -1,9 +1,11 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { X, Zap } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 
+import { botWallClock } from '@common/botCalendar';
 import { BotHomeStatus } from '@/modules/bots/BotHomeStatus';
 import { useBotCatalog } from '@/modules/bots/context/useBotCatalog';
+import { nextHomeRun, parseHomeSchedule } from '@/modules/bots/utils/homeSchedule';
 import { usePaletteOps } from '@/modules/command-palette';
 import { api, readApiJson } from '@/shared/api';
 import type { BotActivity, BotSummary, BotTrigger } from '@/shared/types';
@@ -16,6 +18,17 @@ type Props = {
   activeSessions?: ReadonlySet<string>;
   queuedSessions?: ReadonlySet<string>;
 };
+type ScheduleReview = { original: string; target: BotSummary; draft: BotTrigger; draftId: string };
+const SCHEDULE_KINDS = ['interval', 'once', 'calendar'];
+const localZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+const timeZones = (Intl as { supportedValuesOf?: (key: 'timeZone') => string[] }).supportedValuesOf?.('timeZone');
+const zoneOptions = [...new Set([localZone, 'UTC', ...(timeZones ?? [])])].map(zone => <option key={zone}>{zone}</option>);
+
+function localInput(draft: BotTrigger) {
+  if (!draft.at || !draft.zone) return '';
+  return new Date(botWallClock(draft.zone).wall(draft.at) + draft.at % 60000).toISOString().slice(0, 23);
+}
+
 const initial: BotTrigger = { kind: 'interval', minutes: 60, prompt: '', proactive: false };
 const weekdays = Array.from({ length: 7 }, (_, i) =>
   new Date(2024, 0, 7 + i).toLocaleDateString(undefined, { weekday: 'short' }));
@@ -36,27 +49,67 @@ function needsMemoryReview(notice: BotActivity['notices'][number]) {
 export function BotAutomations({ bot, home, onOpen, activeSessions, queuedSessions }: Props) {
   const { t } = useTranslation('sidebar', { keyPrefix: 'bots.automation' });
   const { t: workerStatus } = useTranslation('sidebar', { keyPrefix: 'bots.workerStatus' });
-  const { activity, activityAt, refreshActivity } = useBotCatalog();
+  const { bots, registerReview, activity, activityAt, refreshActivity } = useBotCatalog();
   const { insertComposerText } = usePaletteOps();
   const unread = activity.find((item) => item.botId === bot.id);
-  // A Home review opens the same dialog at the selected proposal, even below newer notices.
-  const [dialog, setDialog] = useState<{ reviewId?: string } | null>(null);
+  // Manual management, a pending Home request and its saved list share one dialog.
+  const [dialog, setDialog] = useState<{
+    reviewId?: string;
+    review?: ScheduleReview;
+    saved?: { target: BotSummary; rules: BotActivity['rules'] };
+  } | null>(null);
+  const review = dialog?.review;
+  const saved = dialog?.saved;
   const open = dialog !== null;
-  const setOpen = useCallback((show: boolean, reviewId?: string) => setDialog(show ? { reviewId } : null), []);
+  function setOpen(show: boolean, reviewId?: string) {
+    setDialog(show ? { reviewId } : null);
+  }
   const reviewCard = useRef<HTMLElement>(null);
   // Only fetch full notices for the open bot.
   const [snapshot, setSnapshot] = useState<{ data: BotActivity; at: number; signal: string }>();
   const data = snapshot?.data;
   const now = Math.max(snapshot?.at ?? 0, activityAt);
+  // Keep the last good snapshot available after a refresh fails.
   const [loadFailed, setLoadFailed] = useState(false);
   // Drafts are local until explicitly added.
-  const [draft, setDraft] = useState(initial);
+  const [manualDraft, setManualDraft] = useState(initial);
+  const draft = review?.draft ?? manualDraft;
+  function setDraft(value: BotTrigger) {
+    if (review) setDialog({ review: { ...review, draft: value } });
+    else setManualDraft(value);
+  }
+  // Refresh relative previews while the form is open, including when a one-off expires.
+  const [previewAt, setPreviewAt] = useState(0);
+  const next = review && nextHomeRun(draft, previewAt);
+  const validPrompt = !!draft.prompt.trim() && draft.prompt.length <= 4000 && !draft.prompt.includes('\0');
+  const targetAvailable = review && bots?.some(item => item.id === review.target.id && item.sessionId === review.target.sessionId);
+  useEffect(() => {
+    if (!review?.draftId) return;
+    const timer = window.setInterval(() => setPreviewAt(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [review?.draftId]);
   // Keep server errors visible until the next attempt.
   const [error, setError] = useState('');
   // Ignore stale poll results after mutations.
   const request = useRef(0);
   // Serialize user actions.
   const [busy, setBusy] = useState(false);
+  // A submit can repeat before React commits the disabled button.
+  const saving = useRef(false);
+  useLayoutEffect(() => {
+    if (!home || !bot.sessionId) return;
+    return registerReview((path, session, text, attachments) => {
+      if (path !== bot.homePath || session !== bot.sessionId) return 'chat';
+      if (open || saving.current) return 'blocked';
+      const parsed = parseHomeSchedule(text, Date.now(), localZone);
+      if (!parsed) return 'chat';
+      const draftId = Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, '0')).join('');
+      setError(attachments ? t('textOnly') : '');
+      setPreviewAt(Date.now());
+      setDialog({ review: { original: text, target: bot, draft: parsed, draftId } });
+      return 'opened';
+    });
+  }, [home, bot, open, registerReview, t]);
   const count = unread?.unread ?? 0;
   const approvals = unread?.approvals ?? 0;
   // Keep the inbox compact on a phone while still allowing access to every open card.
@@ -119,15 +172,19 @@ export function BotAutomations({ bot, home, onOpen, activeSessions, queuedSessio
   }, [home, open, snapshot, signal, approvals, activityAt, load]);
 
   async function save(action: () => Promise<Response>, adding = false, draftText?: string) {
-    if (busy) return;
+    if (busy || saving.current) return;
+    saving.current = true;
     request.current++;
     setBusy(true);
     setError('');
     try {
       const { data } = await readApiJson<{ data: BotActivity }>(await action());
-      setSnapshot({ data, at: Date.now(), signal });
-      setLoadFailed(false);
-      if (adding) setDraft(initial);
+      if (!review || review.target.id === bot.id) {
+        setSnapshot({ data, at: Date.now(), signal });
+        setLoadFailed(false);
+      }
+      if (review) setDialog({ saved: { target: review.target, rules: data.rules } });
+      else if (adding) setDraft(initial);
       refreshActivity();
       if (draftText) {
         setOpen(false);
@@ -136,12 +193,16 @@ export function BotAutomations({ bot, home, onOpen, activeSessions, queuedSessio
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : t('failed'));
     } finally {
+      saving.current = false;
       setBusy(false);
     }
   }
 
   function choose(kind: BotTrigger['kind']) {
-    if (kind === 'look') {
+    if (review) {
+      setDraft({ kind, prompt: draft.prompt, zone: draft.zone, proactive: false, minutes: 0,
+        ...(kind === 'calendar' ? { days: [], time: '' } : {}) });
+    } else if (kind === 'look') {
       setDraft({ ...initial, kind, cadence: '4h', weekdaysOnly: true, zone: Intl.DateTimeFormat().resolvedOptions().timeZone });
     } else if (kind === 'memory' || kind === 'calendar') {
       setDraft({ ...initial, kind, time: kind === 'memory' ? '03:00' : '09:00',
@@ -200,12 +261,17 @@ export function BotAutomations({ bot, home, onOpen, activeSessions, queuedSessio
             onClick={() => void save(() => api.bots.dismiss(bot.id, latest.id))}><X /></Button>
         </div>
       )}
-      <Dialog open={open} onOpenChange={setOpen}>
+      <Dialog open={open} onOpenChange={show => {
+        if (review && saving.current) return;
+        if (review) setError('');
+        setOpen(show);
+      }}>
         <DialogContent aria-labelledby="automations-title" initialFocusRef={reviewCard}
-          className="max-h-[90dvh] w-[calc(100%-2rem)] max-w-lg gap-3 overflow-y-auto p-5 text-sm">
-          <DialogTitle id="automations-title" className="not-sr-only min-w-0 break-words pr-6 text-lg font-semibold">{t('title')} · {bot.name}</DialogTitle>
-          {(error || loadFailed) && <p role="alert" className="text-destructive">{error || t('failed')}</p>}
-          {open && data && (
+          className="grid max-h-[90dvh] w-[calc(100%-2rem)] max-w-lg gap-3 overflow-y-auto p-5 text-sm">
+          <DialogTitle id="automations-title" className="not-sr-only min-w-0 break-words pr-6 text-lg font-semibold">{review ? t('reviewTitle') : t('title')} · {review?.target.name ?? saved?.target.name ?? bot.name}</DialogTitle>
+          {saved && <p role="status">{t('saved', { name: saved.target.name })}</p>}
+          {(error || (loadFailed && !review && !saved)) && <p role="alert" className="text-destructive">{error || t('failed')}</p>}
+          {open && data && !review && !saved && (
             <>
               {data.approvals.map((entry) => (
                 <Button key={entry.sessionId} variant="outline" className="min-w-0" onClick={() => navigate(entry.sessionId)}>
@@ -296,11 +362,13 @@ export function BotAutomations({ bot, home, onOpen, activeSessions, queuedSessio
                   ))}
                 </section>
               )}
-              {data.rules.map((rule) => (
+            </>
+          )}
+          {open && !review && (saved?.rules ?? data?.rules)?.map((rule) => (
                 <section key={rule.id} className="min-w-0 space-y-1 rounded-lg border border-border p-3">
                   <div className="font-medium">{t(rule.kind)} {rule.proactive ? '· ' + t('proactive') : ''}
                     {rule.minutes > 0 && ' · ' + t('every', { minutes: rule.minutes })}</div>
-                  {rule.kind === 'look' && data.sources?.sessions && (
+                  {rule.kind === 'look' && !saved && data?.sources?.sessions && (
                     <p className="text-xs text-muted-foreground">{t('sessions')}</p>
                   )}
                   {rule.schedule && <p className="text-xs text-muted-foreground">{describeSchedule(rule.schedule)}</p>}
@@ -318,7 +386,7 @@ export function BotAutomations({ bot, home, onOpen, activeSessions, queuedSessio
                         : rule.detail}
                     </p>
                   )}
-                  <div className="flex flex-wrap justify-end gap-1">
+                  {!saved && <div className="flex flex-wrap justify-end gap-1">
                     {rule.workerSession && (
                       <Button size="sm" variant="outline" onClick={() => navigate(rule.workerSession!)}>{t('openWorker')}</Button>
                     )}
@@ -329,20 +397,72 @@ export function BotAutomations({ bot, home, onOpen, activeSessions, queuedSessio
                         {t(action === 'run' && ['look', 'commit'].includes(rule.kind) ? 'check' : action)}
                       </Button>
                     ))}
-                  </div>
+                  </div>}
                 </section>
               ))}
-              <form className="min-w-0 space-y-3" onSubmit={(event) => {
+          {saved && (
+            <div className="flex justify-end">
+              <Button variant="outline" onClick={() => setOpen(false)}>{t('close')}</Button>
+            </div>
+          )}
+          {open && (data || review) && !saved && (
+              <form className="min-w-0 space-y-3" onKeyDown={event => {
+                if (review && event.key === 'Enter' && event.target instanceof HTMLInputElement) event.preventDefault();
+              }} onSubmit={(event) => {
                 event.preventDefault();
-                void save(() => api.bots.automate(bot.id, draft), true);
+                if (!review) {
+                  void save(() => api.bots.automate(bot.id, draft), true);
+                  return;
+                }
+                const currentTime = Date.now();
+                const upcoming = nextHomeRun(draft, currentTime);
+                setPreviewAt(currentTime);
+                if (!home || !targetAvailable || !upcoming || !validPrompt ||
+                    (draft.kind === 'calendar' && upcoming !== next)) return;
+                void save(() => api.bots.automate(review.target.id, {
+                  ...draft, prompt: draft.prompt.trim(), draftId: review.draftId, homeSession: review.target.sessionId,
+                }), true);
               }}>
+                <fieldset className="min-w-0 space-y-3" disabled={!!review && busy}>
+                {review && (
+                  <>
+                    <p className="max-h-24 overflow-y-auto break-words rounded-md bg-muted p-2">{review.original}</p>
+                    <label className="block space-y-1">
+                      <span>{t('target')}</span>
+                      <select className="w-full rounded-md border border-input bg-background p-2" value={review.target.id}
+                        onChange={event => {
+                          const target = bots?.find(item => item.id === event.target.value);
+                          if (target?.sessionId) setDialog({ review: { ...review, target } });
+                        }}>
+                        {!targetAvailable && <option disabled value={review.target.id}>{t('changed')}</option>}
+                        {bots?.filter(item => item.sessionId && (targetAvailable || item.id !== review.target.id)).map(item => (
+                          <option key={item.id} value={item.id}>{item.name} · {item.provider}</option>
+                        ))}
+                      </select>
+                    </label>
+                    {targetAvailable
+                      ? <p className="break-all text-xs text-muted-foreground">{t('destination', { name: review.target.name })} · {review.target.sessionId}</p>
+                      : <p role="alert">{t('changed')}</p>}
+                    <label className="block space-y-1">
+                      <span>{t('zone')}</span>
+                      <select className="w-full rounded-md border border-input bg-background p-2" value={draft.zone}
+                        onChange={event => {
+                          const zone = event.target.value;
+                          const local = localInput(draft);
+                          setDraft({ ...draft, zone, ...(local ? { at: botWallClock(zone).instant(Date.parse(local + 'Z')) } : {}) });
+                        }}>
+                        {zoneOptions}
+                      </select>
+                    </label>
+                  </>
+                )}
                 <label className="block space-y-1">
                   <span>{t('trigger')}</span>
                   <select className="w-full rounded-md border border-input bg-background p-2" value={draft.kind}
                     onChange={(event) => choose(event.target.value as BotTrigger['kind'])}>
-                    {['interval', 'once', 'calendar', 'commit', 'look', 'memory', 'worker'].map((kind) => (
+                    {(review ? SCHEDULE_KINDS : [...SCHEDULE_KINDS, 'commit', 'look', 'memory', 'worker']).map((kind) => (
                       <option key={kind} value={kind} disabled={(kind === 'memory' && !supported) ||
-                        (['look', 'memory'].includes(kind) && data.rules.some((rule) => rule.kind === kind))}>
+                        (['look', 'memory'].includes(kind) && data?.rules.some((rule) => rule.kind === kind))}>
                         {t(kind)}
                       </option>
                     ))}
@@ -386,7 +506,7 @@ export function BotAutomations({ bot, home, onOpen, activeSessions, queuedSessio
                       <select required className="w-full rounded-md border border-input bg-background p-2"
                         value={draft.projectId ?? ''} onChange={(event) => setDraft({ ...draft, projectId: event.target.value })}>
                         <option value="">{t('selectProject')}</option>
-                        {data.projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}
+                        {data?.projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}
                       </select>
                     </label>
                     <p className="text-xs text-muted-foreground">{t('workerHint')}</p>
@@ -411,8 +531,12 @@ export function BotAutomations({ bot, home, onOpen, activeSessions, queuedSessio
                   </>
                 ) : draft.kind === 'once' ? (
                   <label className="block space-y-1">
-                    <span>{t('at')}</span>
-                    <Input required type="datetime-local" onChange={(event) => setDraft({ ...draft, at: Date.parse(event.target.value) })} />
+                    <span>{review ? t('runAt') : t('at')}</span>
+                    <Input key={draft.zone} required type="datetime-local" step={review ? 'any' : 60}
+                      defaultValue={review ? localInput(draft) : undefined}
+                      onChange={event => setDraft({ ...draft, at: review
+                        ? botWallClock(draft.zone!).instant(Date.parse(event.target.value + 'Z'))
+                        : Date.parse(event.target.value) })} />
                   </label>
                 ) : draft.kind === 'look' && draft.cadence !== 'interval' ? null : (
                   <label className="block space-y-1">
@@ -453,14 +577,27 @@ export function BotAutomations({ bot, home, onOpen, activeSessions, queuedSessio
                   </label>
                 )}
                 {!['memory', 'worker', 'look'].includes(draft.kind) && <p className="text-xs text-muted-foreground">{t('cost')}</p>}
+                {review && (next ? (
+                  <p className="rounded-md bg-muted p-2 font-medium">
+                    {t('next')} · <time dateTime={new Date(next).toISOString()}>
+                      {new Date(next).toLocaleString(undefined, { timeZone: draft.zone, timeZoneName: 'short' })} · {draft.zone}
+                    </time>
+                    {draft.kind === 'interval' && ' · ' + t('every', { minutes: draft.minutes })}
+                    {draft.days && ' · ' + draft.days.map(day => weekdays[day]).join(' ')}
+                  </p>
+                ) : <p role="alert" className="text-destructive">{t('fixTime')}</p>)}
+                </fieldset>
                 <div className="flex flex-wrap justify-end gap-2">
-                  <Button type="button" variant="outline" onClick={() => setOpen(false)}>{t('close')}</Button>
-                  <Button type="submit" disabled={busy || draft.days?.length === 0 || (draft.kind === 'worker' && !draft.projectId)}>
-                    {t(draft.kind === 'worker' ? 'delegate' : 'add')}
+                  <Button type="button" variant="outline" disabled={!!review && busy} onClick={() => {
+                    if (review) setError('');
+                    setOpen(false);
+                  }}>{t(review ? 'cancelReview' : 'close')}</Button>
+                  <Button type="submit" disabled={busy || draft.days?.length === 0 || (draft.kind === 'worker' && !draft.projectId)
+                    || (!!review && (!targetAvailable || !next || !validPrompt))}>
+                    {t(review ? 'confirm' : draft.kind === 'worker' ? 'delegate' : 'add')}
                   </Button>
                 </div>
               </form>
-            </>
           )}
         </DialogContent>
       </Dialog>
