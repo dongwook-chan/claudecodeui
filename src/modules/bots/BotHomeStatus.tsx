@@ -39,7 +39,7 @@ function statusRows({ data, memoryReviews, now, summary, homeId, activeSessions,
     const session = notice.workerSession;
     if (session && !latest.has(session)) latest.set(session, notice);
     if (notice.kind !== 'decision' || notice.dismissed) continue;
-    decisions.push({ key: notice.id, label: 'automation.decision', title: notice.message, session });
+    decisions.push({ key: notice.id, label: 'automation.decision', title: notice.message, session: session ?? notice.homeSession });
     if (session) requested.add(session);
   }
   for (const { sessionId, title } of data.approvals) {
@@ -76,16 +76,18 @@ function statusRows({ data, memoryReviews, now, summary, homeId, activeSessions,
           replies.push({ ...item, label: 'automation.finished' });
         }
       } else if (status === 'running') running.push({ ...item, label: 'workerStatus.running' });
-      else if (status === 'error') waiting.push({ ...item, label: 'workerStatus.error' });
+      else if (status === 'error') waiting.push({ ...item,
+        label: session ? 'automation.checkWorker' : 'automation.checkHistory' });
       else if (status === 'stopped' || status === 'interrupted') waiting.push({ ...item, label: 'workerStatus.stopped' });
       else if (status === 'waiting' && rule.enabled) waiting.push({ ...item, label: 'automation.state.waiting' });
       else waiting.push({ ...item, label: 'homeStatus.unknown' });
       continue;
     }
     if (state === 'running') {
-      if (!requested.has(homeId)) {
-        if (queuedSessions?.has(homeId)) waiting.push({ ...item, label: 'homeStatus.queued', session: homeId });
-        else running.push({ ...item, label: 'workerStatus.running', session: homeId });
+      const original = rule.homeSession ?? homeId;
+      if (!requested.has(original)) {
+        if (queuedSessions?.has(original)) waiting.push({ ...item, label: 'homeStatus.queued', session: original });
+        else running.push({ ...item, label: 'workerStatus.running', session: original });
       }
     } else if (['busy', 'needsChat', 'unavailable', 'partial', 'error', 'interrupted'].includes(state)) {
       waiting.push({ ...item, label: 'automation.state.' + state });
@@ -95,7 +97,7 @@ function statusRows({ data, memoryReviews, now, summary, homeId, activeSessions,
       && (!next || nextAt < next.nextAt)) next = rule;
   }
 
-  if (!data.rules.some(rule => rule.kind !== 'worker' && rule.state === 'running')) addActivity(homeId, '');
+  if (!data.rules.some(rule => rule.kind !== 'worker' && rule.state === 'running' && (rule.homeSession ?? homeId) === homeId)) addActivity(homeId, '');
   // Removing a rule leaves its notice and its original session accessible.
   for (const [session, notice] of latest) {
     if (notice.dismissed || notice.kind === 'decision' || addActivity(session, notice.workerTitle || session)) continue;

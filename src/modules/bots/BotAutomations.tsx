@@ -68,6 +68,16 @@ export function BotAutomations({ bot, home, onOpen, activeSessions, queuedSessio
     const current = item.kind === 'workerFailure' && item.workerSession && statuses.get(item.workerSession);
     return current ? workerStatus(current) : t(item.kind);
   }
+  function noticeText(item: BotActivity['notices'][number]) {
+    // Older failure notices contain the original instruction instead of a result.
+    if (item.kind === 'failure') return t(item.homeSession ? 'checkHome' : 'checkHistory');
+    if (item.kind === 'workerFailure') {
+      if (!item.workerSession) return t('checkHistory');
+      const status = statuses.get(item.workerSession);
+      return status && status !== 'error' ? '' : t('checkWorker');
+    }
+    return item.message;
+  }
   const notices = data?.notices.filter((notice) => notice.kind !== 'decision') ?? [];
   // Home already lists worker updates and pending memory reviews. Keep other notices in the banner.
   const latest = notices.find(notice => !notice.dismissed && !notice.workerSession && !needsMemoryReview(notice));
@@ -183,7 +193,7 @@ export function BotAutomations({ bot, home, onOpen, activeSessions, queuedSessio
       {home && current && !suggestion && latest && count > 0 && (
         <div role="status" className="flex w-full items-center gap-1 rounded-md bg-muted px-2 text-xs">
           <button className="min-w-0 flex-1 truncate py-2 text-left" onClick={() => setOpen(true)}>
-            <strong>{bot.name}</strong> · {noticeLabel(latest)} · {latest.message}
+            <strong>{bot.name}</strong> · {noticeLabel(latest)} · {noticeText(latest)}
           </button>
           {latest.kind === 'look' && <Button size="sm" variant="ghost" onClick={() => reply(latest.message)}>{t('reply')}</Button>}
           <Button size="icon" variant="ghost" className="size-7" aria-label={t('dismiss')} disabled={busy}
@@ -210,8 +220,9 @@ export function BotAutomations({ bot, home, onOpen, activeSessions, queuedSessio
                       {item.workerTitle && <h4 className="font-medium">{item.workerTitle}</h4>}
                       <p className="whitespace-pre-wrap">{item.message}</p>
                       <div className="flex flex-wrap justify-end gap-1">
-                        {item.workerSession
-                          ? <Button size="sm" onClick={() => navigate(item.workerSession!)}>{t('answerWorker')}</Button>
+                        {item.homeSession
+                          ? <Button size="sm" onClick={() => navigate(item.homeSession!)}>{t('openOriginal')}</Button>
+                          : item.workerSession ? <Button size="sm" onClick={() => navigate(item.workerSession!)}>{t('answerWorker')}</Button>
                           : <span className="text-xs text-muted-foreground">{t('noWorkerSession')}</span>}
                         <Button size="sm" variant="outline" disabled={busy} onClick={() =>
                           void save(() => api.bots.dismiss(bot.id, item.id, true))}>{t('resolve')}</Button>
@@ -257,16 +268,19 @@ export function BotAutomations({ bot, home, onOpen, activeSessions, queuedSessio
                       ref={dialog.reviewId === item.id ? reviewCard : undefined} tabIndex={-1}>
                       <div className="text-xs text-muted-foreground">{noticeLabel(item)} · {format(item.createdAt)}</div>
                       {item.workerTitle && <p className="break-words font-medium">{item.workerTitle}</p>}
-                      <p className="mt-1 whitespace-pre-wrap break-words">{item.message}</p>
+                      <p className="mt-1 whitespace-pre-wrap break-words">{noticeText(item)}</p>
                       {item.kind === 'workerFailure' && !item.workerSession && (
                         <p className="text-xs text-muted-foreground">{t('noWorkerSession')}</p>
                       )}
                       <div className="flex flex-wrap justify-end gap-1">
+                        {item.homeSession && (
+                          <Button size="sm" variant="outline" onClick={() => navigate(item.homeSession!)}>{t('openOriginal')}</Button>
+                        )}
                         {item.workerSession && (
                           <Button size="sm" variant="outline" onClick={() => navigate(item.workerSession!)}>{t('openWorker')}</Button>
                         )}
                         {home && item.kind === 'look' && <Button size="sm" variant="ghost" onClick={() => reply(item.message)}>{t('reply')}</Button>}
-                        {!home && bot.sessionId && <Button size="sm" variant="ghost" onClick={() => {
+                        {!home && !item.homeSession && bot.sessionId && <Button size="sm" variant="ghost" onClick={() => {
                           setOpen(false);
                           if (bot.sessionId) onOpen(bot.sessionId);
                         }}>{t('home')}</Button>}

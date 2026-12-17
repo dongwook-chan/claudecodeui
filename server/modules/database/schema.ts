@@ -351,6 +351,20 @@ CREATE INDEX IF NOT EXISTS idx_bot_automations_due ON bot_automations(enabled, n
 CREATE INDEX IF NOT EXISTS idx_bot_automations_bot ON bot_automations(bot_id);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_bots_one_look ON bot_automations(bot_id) WHERE kind = 'look';
 CREATE UNIQUE INDEX IF NOT EXISTS idx_bots_one_memory ON bot_automations(bot_id) WHERE kind = 'memory';
+-- One in-flight claim per rule. The dispatcher removes it atomically with the final notice.
+CREATE TABLE IF NOT EXISTS bot_automation_runs (
+    rule_id TEXT PRIMARY KEY NOT NULL REFERENCES bot_automations(id) ON DELETE CASCADE,
+    run_id TEXT UNIQUE NOT NULL,
+    started_at INTEGER NOT NULL,
+    session_id TEXT REFERENCES sessions(session_id) ON DELETE SET NULL ON UPDATE CASCADE,
+    dispatched_at INTEGER,
+    terminal_at INTEGER,
+    input_hash TEXT,
+    thread_id TEXT,
+    turn_id TEXT,
+    outcome TEXT,
+    reply TEXT
+);
 CREATE TABLE IF NOT EXISTS bot_look_options (
     rule_id TEXT PRIMARY KEY NOT NULL REFERENCES bot_automations(id) ON DELETE CASCADE,
     options TEXT NOT NULL

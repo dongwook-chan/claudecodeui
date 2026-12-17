@@ -46,6 +46,8 @@ type ChatRun = {
   startedAt: number;
   completedAt: number | null;
   resumeOptions?: SessionResumeOptions;
+  /** Server-only detached dispatch identity, independent of the session's next turn. */
+  tracking?: { id: string; complete(events: NormalizedMessage[]): void };
   /** Dispatch preserves unsent claims only when a scheduled turn preempts startup. */
   startupCancellation?: 'explicit' | 'preempted';
 };
@@ -166,6 +168,11 @@ function decorateAndRecordEvent(run: ChatRun, message: NormalizedMessage): Norma
     run.events.splice(0, run.events.length - MAX_BUFFERED_EVENTS_PER_RUN);
   }
 
+  // Persist the terminal event before another run can take this session's slot.
+  if (message.kind === 'complete' && run.tracking) {
+    try { run.tracking.complete(run.events); }
+    catch { console.warn('Could not record detached turn completion'); }
+  }
   return outbound;
 }
 

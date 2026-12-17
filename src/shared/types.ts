@@ -2205,11 +2205,13 @@ export type BotActivity = {
   rules: Array<Omit<BotTrigger, 'proactive'> & {
     id: string; enabled: number; proactive: number; nextAt: number;
     lastAt: number | null; state: string; detail: string | null;
-    workerSession: string | null; workerStatus?: BotWorkerStatus; schedule: string | null;
+    homeSession?: string | null; workerSession: string | null; workerStatus?: BotWorkerStatus; schedule: string | null;
   }>;
   notices: Array<{
     id: string; kind: string; message: string; createdAt: number; dismissed: number; reviewable: number; applied: number;
     workerSession: string | null; workerTitle: string | null;
+    /** Original automation chat, even if the owner has since opened a new Home. */
+    homeSession?: string | null;
   }>;
 };
 

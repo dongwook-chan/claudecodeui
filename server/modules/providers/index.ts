@@ -32,5 +32,5 @@ export {
   sideQuestionsService,
 } from './services/side-questions.service.js';
 
-// Bots displays the outcome of a quota continuation alongside the original dispatch record.
-export { codexWorkerOutcomes } from './list/codex/codex-worker-outcomes.provider.js';
+// Bots recovers interrupted turns and displays quota continuation outcomes.
+export { codexAutomationTurn, codexWorkerOutcomes } from './list/codex/codex-worker-outcomes.provider.js';

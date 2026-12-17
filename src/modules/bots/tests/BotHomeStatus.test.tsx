@@ -193,7 +193,7 @@ test('requests lead, current activity wins over dispatch failures and only the l
   const items = rows();
   assert.deepEqual(items.map(item => item.textContent?.split(' · ')[0]), [
     'automation.decision', 'automation.decision', 'workerStatus.approval',
-    'workerStatus.running', 'workerStatus.running', 'workerStatus.stopped', 'workerStatus.error',
+    'workerStatus.running', 'workerStatus.running', 'workerStatus.stopped', 'automation.checkWorker',
     'homeStatus.queued', 'automation.state.busy', 'automation.finished', 'automation.finished', 'automation.next',
   ]);
   assert.doesNotMatch(document.body.textContent!, /workerFailure|resolved|read|stale|unrelated|message-live|message-continued/);
@@ -319,4 +319,27 @@ test('approval replacements with unchanged counts navigate to the latest session
   await act(async () => finish(ok(empty)));
   fireEvent.click(rows()[0]);
   assert.deepEqual(open.mock.calls, [['first'], ['replacement']]);
+});
+
+test('recovery opens the original Home for active tasks, questions and failures without echoing the instruction', async () => {
+  const rules = [{ id: 'r', kind: 'once', state: 'running', homeSession: 'active-home', prompt: 'Build' }];
+  const notices = [
+    { ...notice('question', 'decision'), workerSession: null, homeSession: 'question-home' },
+    { ...notice('instruction', 'failure'), workerSession: null, homeSession: 'failed-home' },
+    { ...notice('unavailable', 'failure'), workerSession: null, homeSession: null },
+  ];
+  vi.mocked(api.bots.activity).mockImplementation(async () => ok([{ botId: 'a', unread: 3, approvals: 0 }]));
+  vi.mocked(api.bots.automations).mockImplementation(async () => ok({ ...empty, rules, notices }));
+  render(view());
+  const banner = within(await screen.findByRole('status'));
+  assert.ok(banner.getByText(/checkHome/));
+  fireEvent.click(toggle());
+  for (const row of rows()) fireEvent.click(row);
+  fireEvent.click(banner.getByText(/checkHome/));
+  const dialog = within(await screen.findByRole('dialog'));
+  assert.ok(dialog.getByText('checkHistory'));
+  assert.doesNotMatch(document.body.textContent!, /message-instruction|message-unavailable|automation.finished/);
+  const card = dialog.getByText('checkHome').closest('article')!;
+  fireEvent.click(within(card).getByRole('button', { name: 'openOriginal' }));
+  assert.deepEqual(open.mock.calls.flat(), ['question-home', 'active-home', 'failed-home']);
 });

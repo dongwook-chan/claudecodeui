@@ -98,6 +98,7 @@ export type ProviderRuntimeGateway = SideQuestionRuntime & {
 type ChatWebSocketDependencies = {
   /** Central dispatcher for every provider SDK/CLI runtime. */
   runtime: ProviderRuntimeGateway;
+  tracking?: NonNullable<ReturnType<typeof chatRunRegistry.startRun>>['tracking'];
 };
 
 /**
@@ -309,6 +310,7 @@ async function dispatchRun(
     return { started: false, error: 'A run is already in progress for this session.', retryable: true };
   }
 
+  if (!ws && dependencies.tracking) run.tracking = dependencies.tracking;
   let externalActivity;
   try { externalActivity = await sessionsService.getExternalSessionActivity(sessionId, { includeIdle: true }); }
   catch (error) {
@@ -995,7 +997,7 @@ function handlePermissionResponse(data: AnyRecord, dependencies: ChatWebSocketDe
 /**
  * Runs a turn for a session with no client attached.
  *
- * Used by scheduled messages, which fire from a timer: there is no socket to
+ * Used by Bots and scheduled messages, which fire from a timer: there is no socket to
  * report errors to and no audience to stream to. The run is registered exactly
  * like an interactive one, so anyone who opens the session while it is going
  * subscribes and replays it from the start, and the session shows as busy

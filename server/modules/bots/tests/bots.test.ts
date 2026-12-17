@@ -11,7 +11,7 @@ import express from 'express';
 
 import type { ProviderRuntimeGateway } from '@/modules/websocket/index.js';
 import { closeConnection, getConnection, initializeDatabase, projectsDb, sessionsDb, userDb } from '@/modules/database/index.js';
-import { AppError } from '@/shared/index.js';
+import { AppError, createCompleteMessage, createNormalizedMessage } from '@/shared/index.js';
 
 test('bot homes survive restarts and fresh chats without overwriting edits or deleting history', async (t) => {
   const root = await mkdtemp(path.join(process.env.WORKSPACES_ROOT || os.homedir(), '.cloudcli-bots-test-'));
@@ -160,18 +160,26 @@ test('bot homes survive restarts and fresh chats without overwriting edits or de
     let answer = 'NO_UPDATE';
     const runtime = {
       hasBackgroundWork: () => busy,
+      getPendingApprovalsForSession: () => [],
       askSideQuestion: async () => {
         asks++;
         return { status: 'done', answer };
       },
     } as unknown as ProviderRuntimeGateway;
     const sends: string[] = [];
-    const tick = (now: number) => botAutomations.tick(runtime, now, async (input) => {
+    function reply(content = 'Done') {
+      return [
+        createNormalizedMessage({ kind: 'text', role: 'assistant', content, provider: 'codex' }),
+        createCompleteMessage({ exitCode: 0, provider: 'codex' }),
+      ];
+    }
+    const tick = (now: number) => botAutomations.tick(runtime, now, async (input, { tracking }) => {
       assert.equal(input.sessionId, restored.sessionId);
       assert.equal(input.userId, owner);
       assert.equal(input.options?.effort, 'high');
       assert.ok(!input.interruptActiveRun);
       sends.push(input.content);
+      tracking!.complete(reply());
       return { started: true, error: null };
     });
     // Creation, editing, reopening Home and reading automations must never opt a bot in.
@@ -213,7 +221,7 @@ test('bot homes survive restarts and fresh chats without overwriting edits or de
     getConnection().prepare("UPDATE bot_automations SET state = 'running' WHERE id = ?").run(recurring.id);
     startBotAutomations(runtime);
     stopBotAutomations();
-    assert.equal((await list()).rules[0].state, 'interrupted');
+    assert.equal((await list()).rules[0].state, 'error');
     await control(recurring.id, 'remove');
 
     await mkdir(first.project_path, { recursive: true });
@@ -382,7 +390,7 @@ test('bot homes survive restarts and fresh chats without overwriting edits or de
     assert.equal(external.mock.callCount(), 0);
 
     // Simulate a pre-link database, then reopen with the migration applied twice.
-    const legacy = (await list()).notices;
+    const legacy = (await list()).notices.map(item => ({ ...item, homeSession: null }));
     getConnection().exec('ALTER TABLE bot_notices DROP COLUMN worker_session');
     for (let i = 0; i < 2; i++) {
       closeConnection();
@@ -391,15 +399,14 @@ test('bot homes survive restarts and fresh chats without overwriting edits or de
     }
 
     await call('POST', endpoint, { kind: 'worker', projectId: 'unknown', prompt: 'Check' }, 400);
-    const { chatRunRegistry } = await import('@/modules/websocket/index.js');
-    const reply = t.mock.method(chatRunRegistry, 'getRun', () => ({ events: [{ kind: 'text', content: 'Done' }] }));
     const delegate = async (prompt: string) => (await add({ kind: 'worker', projectId: first.project_id, prompt })).rules[0];
     const worker = await delegate('Review A');
     let workerId = '';
-    await botAutomations.tick(runtime, worker.nextAt, async ({ sessionId, content }) => {
+    await botAutomations.tick(runtime, worker.nextAt, async ({ sessionId, content }, { tracking }) => {
       assert.match(content, /Review/);
       assert.notEqual(sessionId, restored.sessionId);
       workerId = sessionId;
+      tracking!.complete(reply());
       return { started: true, error: null };
     });
     assert.equal((await list()).rules[0].state, 'sent');
@@ -424,8 +431,10 @@ test('bot homes survive restarts and fresh chats without overwriting edits or de
     git('worktree', 'remove', worktree);
 
     const other = await delegate('Review B');
-    await botAutomations.tick(runtime, other.nextAt, async () => ({ started: true, error: null }));
-    reply.mock.restore();
+    await botAutomations.tick(runtime, other.nextAt, async (_, { tracking }) => {
+      tracking!.complete(reply());
+      return { started: true, error: null };
+    });
     const otherId = (await list()).rules[0].workerSession;
     assert.ok(otherId && otherId !== workerId);
     closeConnection();
@@ -459,16 +468,16 @@ test('bot homes survive restarts and fresh chats without overwriting edits or de
       startBotAutomations(runtime);
       stopBotAutomations();
       const notices = await failures();
-      assert.equal(notices.length, 3);
-      assert.equal(notices.find(item => item.message === 'Review B')?.workerSession, otherId);
-      assert.equal(notices.find(item => item.message === 'Review D')?.workerSession, null);
+      assert.deepEqual(notices.map(item => item.workerSession), [null, failedId]);
+      assert.ok(notices.every(item => !item.message.includes('Review')));
+      assert.equal((await results()).filter(item => item.workerSession === otherId).length, 1);
     }
     for (const rule of [other, failed, incomplete]) {
       await call('PUT', endpoint + '/' + rule.id, { action: 'run' }, 400);
     }
     assert.deepEqual((await workers()).sort((a, b) => a.status.localeCompare(b.status)), [
       { sessionId: failedId, title: 'QA · Review C', status: 'error' },
-      { sessionId: otherId, title: 'QA · Review B', status: 'stopped' },
+      { sessionId: otherId, title: 'QA · Review B', status: 'sent' },
     ]);
     const acknowledged = (await failures())[0].id;
     await call('POST', url + '/notices/' + acknowledged + '/dismiss', {});
@@ -476,12 +485,12 @@ test('bot homes survive restarts and fresh chats without overwriting edits or de
     const questions = async () => (await list()).notices.filter(item => item.kind === 'decision' && !item.dismissed);
     const workspaces = [];
     let answerText = '';
-    const questionReply = t.mock.method(chatRunRegistry, 'getRun', () => ({ events: [{ kind: 'text', content: answerText }] }));
     for (const task of ['Release', 'Rollback']) {
       const next = await delegate(task);
       answerText = 'NEEDS_YOU: ' + task + '?';
-      await botAutomations.tick(runtime, next.nextAt, async ({ content }) => {
+      await botAutomations.tick(runtime, next.nextAt, async ({ content }, { tracking }) => {
         assert.match(content, /NEEDS_YOU:/);
+        tracking!.complete(reply(answerText));
         return { started: true, error: null };
       });
       const session = (await list()).rules[0].workerSession;
@@ -491,7 +500,6 @@ test('bot homes survive restarts and fresh chats without overwriting edits or de
       workspaces.push(sessionsDb.getSessionById(session)!.project_path!);
       await control(next.id, 'remove');
     }
-    questionReply.mock.restore();
     const waiting = await questions();
     assert.equal(waiting.length, 2);
     assert.equal(waiting[0].message, 'Rollback?');

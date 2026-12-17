@@ -1,11 +1,11 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 
 import { getConnection, projectsDb, sessionsDb } from '@/modules/database/index.js';
-import { codexWorkerOutcomes } from '@/modules/providers/index.js';
+import { codexAutomationTurn, codexWorkerOutcomes, sessionsService } from '@/modules/providers/index.js';
 import { chatRunRegistry, onRunSettled, runDetachedChatTurn, type ProviderRuntimeGateway } from '@/modules/websocket/index.js';
-import { AppError } from '@/shared/index.js';
+import { AppError, type NormalizedMessage } from '@/shared/index.js';
 
 import { calendarSchedule, nextCalendarRun } from './bot-calendar.service.js';
 import { botLook } from './bot-look.service.js';
@@ -27,16 +27,39 @@ type Rule = {
   next_at: number;
   fingerprint: string | null;
   state: string;
+  worker_session: string | null;
 };
 
 function invalid(message: string): never {
   throw new AppError(message, { statusCode: 400, code: 'INVALID_AUTOMATION' });
 }
 
-function runReply(sessionId: string) {
-  const events = chatRunRegistry.getRun(sessionId)?.events ?? [];
-  if (events.some((event) => event.kind === 'error')) throw new Error('Review the session');
-  return [...events].reverse().find((event) => event.kind === 'text' && event.role !== 'user' && event.content)?.content;
+type Dispatch = Rule & { user_id: number; run_id: string; started_at: number };
+type Pending = Dispatch & {
+  session_id: string | null; thread_id: string | null; turn_id: string | null;
+  dispatched_at: number | null; terminal_at: number | null;
+  input_hash: string | null; outcome: string | null; reply: string | null;
+};
+
+const digest = (text: string) => createHash('sha256').update(text.trim()).digest('hex');
+function workerPrompt(role: string, task: string) {
+  return [role, 'Work only in this worktree. Report your result and checks here.',
+    'If blocked on a user decision, start your final reply with NEEDS_YOU: followed by the question. Never use this for tool approvals.',
+    task].join('\n');
+}
+
+function recordTerminal(id: string, events: NormalizedMessage[]) {
+  const end = events.at(-1);
+  if (end?.kind !== 'complete') return;
+  const success = end.exitCode === 0 && !end.aborted && !events.some(event => event.kind === 'error');
+  // Unphased providers can end with assistant text. Narration before a tool
+  // call or an explicit commentary block is never the answer.
+  const last = [...events].reverse().find(event =>
+    ['text', 'tool_use', 'tool_result', 'thinking'].includes(event.kind));
+  const reply = success && last?.kind === 'text' && last.role === 'assistant' && last.responsePhase !== 'commentary'
+    ? last.content?.trim() : null;
+  getConnection().prepare(`UPDATE bot_automation_runs SET terminal_at = ?, outcome = ?, reply = ?
+    WHERE run_id = ? AND outcome IS NULL`).run(Date.now(), end.aborted ? 'stopped' : reply ? 'completed' : 'unknown', reply ?? null, id);
 }
 
 function requireOwner(user: number, bot: string) {
@@ -78,14 +101,19 @@ function sessionSummary(bot: string) {
 function list(user: number, bot: string) {
   requireOwner(user, bot);
   const db = getConnection();
+  const home = path.join(os.homedir(), '.cloudcli-bots', bot);
   const rules = db.prepare(`SELECT id, kind, prompt, minutes, proactive, enabled, next_at AS nextAt,
     last_at AS lastAt, (SELECT session_id FROM sessions WHERE session_id = worker_session AND isArchived = 0) AS workerSession,
-    schedule, state, detail FROM bot_automations WHERE bot_id = ? ORDER BY rowid DESC`).all(bot);
+    (SELECT s.session_id FROM bot_automation_runs r JOIN sessions s ON s.session_id = r.session_id
+      WHERE r.rule_id = bot_automations.id AND s.project_path = ? AND s.isArchived = 0) AS homeSession,
+    schedule, state, detail FROM bot_automations WHERE bot_id = ? ORDER BY rowid DESC`).all(home, bot);
   const notices = db.prepare(`SELECT n.id, n.kind, n.message, n.created_at AS createdAt, n.dismissed,
     n.revision IS NOT NULL AS reviewable, n.previous_memory IS NOT NULL AS applied,
-    s.session_id AS workerSession, s.custom_name AS workerTitle
+    CASE WHEN n.kind IN ('worker','workerFailure','decision') AND s.project_path <> ? THEN s.session_id END AS workerSession,
+    CASE WHEN s.project_path = ? THEN s.session_id END AS homeSession,
+    CASE WHEN n.kind IN ('worker','workerFailure','decision') AND s.project_path <> ? THEN s.custom_name END AS workerTitle
     FROM bot_notices n LEFT JOIN sessions s ON s.session_id = n.worker_session AND s.isArchived = 0
-    WHERE n.bot_id = ? ORDER BY n.created_at DESC, n.rowid DESC`).all(bot);
+    WHERE n.bot_id = ? ORDER BY n.created_at DESC, n.rowid DESC`).all(home, home, home, bot);
   const projects = botsService.details(user, bot).projectIds.flatMap((id) => {
     const row = projectsDb.getProjectById(id);
     return row && !row.isArchived ? [{ id, name: row.custom_project_name || path.basename(row.project_path) }] : [];
@@ -214,19 +242,88 @@ function activity(user: number) {
   });
 }
 
-function notice(rule: Rule, kind: string, message: string, now: number, revision: string | null = null) {
+function notice(rule: Rule, kind: string, message: string, now: number, revision: string | null = null, sessionId: string | null = null) {
   const db = getConnection();
-  // The worker may have been assigned after dispatch began. Keep its link even if the rule is removed.
   const type = kind === 'failure' && rule.kind === 'worker' ? 'workerFailure' : kind;
   db.prepare(`INSERT INTO bot_notices (id, bot_id, kind, message, created_at, revision, worker_session)
-    SELECT ?, bot_id, ?, ?, ?, ?, worker_session FROM bot_automations WHERE id = ?`)
-    .run(randomUUID(), type, message.slice(0, 4000), now, revision, rule.id);
+    VALUES (?, ?, ?, ?, ?, ?, ?)`).run(randomUUID(), rule.bot_id, type, message.slice(0, 4000), now, revision, sessionId);
   // Pending questions must survive a burst of routine notifications.
   db.prepare(`DELETE FROM bot_notices WHERE bot_id = ? AND (kind <> 'decision' OR dismissed = 1) AND rowid NOT IN
     (SELECT rowid FROM bot_notices WHERE bot_id = ? AND (kind <> 'decision' OR dismissed = 1) ORDER BY rowid DESC LIMIT 50)`).run(rule.bot_id, rule.bot_id);
 }
 
-async function execute(rule: Rule & { user_id: number }, runtime: ProviderRuntimeGateway, now: number, send: typeof runDetachedChatTurn) {
+// Consume the exact claim and publish its result in one transaction. A delayed
+// promise, a settle notification and a restart can race for the same claim.
+function settle(rule: Dispatch, state: string, detail = rule.detail, message = '', kind: string = rule.kind,
+  fingerprint = rule.fingerprint, revision: string | null = null, sessionId: string | null = null) {
+  const db = getConnection();
+  const now = rule.started_at;
+  const interval = rule.minutes * 60000;
+  const nextAt = rule.schedule ? nextCalendarRun(rule.schedule, Math.max(now, Date.now()))
+    : interval ? now + interval * Math.max(1, Math.floor((Date.now() - now) / interval) + 1) : now;
+  const enabled = !['error', 'interrupted'].includes(state) && rule.kind !== 'once' && rule.kind !== 'worker';
+  db.transaction(() => {
+    const result = db.prepare(`UPDATE bot_automations SET state = ?, detail = ?, fingerprint = ?,
+      enabled = ?, last_at = ?, next_at = ? WHERE id = ? AND enabled = 1 AND state = 'running'
+      AND EXISTS (SELECT 1 FROM bot_automation_runs WHERE rule_id = ? AND run_id = ?)`)
+      .run(state, detail, fingerprint, Number(enabled), now, nextAt, rule.id, rule.id, rule.run_id);
+    if (!result.changes) return;
+    if (message) notice(rule, kind, message, now, revision, sessionId);
+    db.prepare('DELETE FROM bot_automation_runs WHERE run_id = ?').run(rule.run_id);
+  })();
+}
+
+function pause(rule: Dispatch, sessionId: string | null = null) {
+  settle(rule, 'error', rule.detail, 'Delivery or final reply could not be verified. Check the original session before retrying.',
+    'failure', rule.fingerprint, null, sessionId);
+}
+
+const active = new Map<string, string>();
+const pendingSql = `SELECT a.*, b.user_id, r.* FROM bot_automation_runs r JOIN bot_automations a ON r.rule_id = a.id
+  JOIN bots b ON a.bot_id = b.id WHERE a.enabled = 1 AND a.state = 'running'`;
+
+async function reconcile(rule: Pending, runtime: ProviderRuntimeGateway) {
+  const db = getConnection();
+  if (rule.outcome === 'stopped') return settle(rule, 'interrupted');
+  const worker = rule.kind === 'worker';
+  const id = rule.session_id;
+  const session = id && sessionsDb.getSessionById(id);
+  const home = path.join(os.homedir(), '.cloudcli-bots', rule.bot_id);
+  if (!id || !session || session.isArchived || (worker
+    ? rule.worker_session !== id || path.basename(session.project_path ?? '') !== 'bot-' + rule.id
+    : session.project_path !== home)) return pause(rule);
+  if (worker && db.prepare(`SELECT 1 FROM bot_notices WHERE bot_id = ? AND worker_session = ?
+    AND kind IN ('worker', 'decision')`).get(rule.bot_id, id)) return settle(rule, 'sent');
+  if (runtime.getPendingApprovalsForSession(id).length) return;
+  const live = chatRunRegistry.getRun(id);
+  if (live?.tracking?.id === rule.run_id && live.status === 'running') return;
+
+  let reply = rule.outcome === 'completed' ? rule.reply : null;
+  const thread = session.provider_session_id;
+  // A lost transport reply leaves the native turn authoritative. Never let a
+  // later manual submission with the same text stand in for the original.
+  if ((rule.outcome === null || rule.outcome === 'unknown') && rule.dispatched_at !== null &&
+    thread && session.provider === 'codex' && rule.input_hash &&
+    (!rule.thread_id || rule.thread_id === thread)) {
+    const turn = codexAutomationTurn(thread, worker ? null : rule.dispatched_at,
+      (prompt, createdAt) => digest(prompt) === rule.input_hash &&
+        (rule.terminal_at === null || createdAt <= rule.terminal_at));
+    if (turn && (!rule.turn_id || turn.id === rule.turn_id)) {
+      if (turn.status === 'interrupted') return settle(rule, 'interrupted');
+      if (turn.status === 'inProgress') {
+        db.prepare('UPDATE bot_automation_runs SET thread_id = ?, turn_id = ? WHERE run_id = ?')
+          .run(thread, turn.id, rule.run_id);
+        if (runtime.hasBackgroundWork(id) || await sessionsService.getExternalSessionActivity(id)) return;
+      }
+      reply = turn.reply;
+    }
+  }
+  if (!reply || reply === rule.prompt.trim() || digest(reply) === rule.input_hash) return pause(rule, id);
+  const question = reply.startsWith('NEEDS_YOU:') && reply.slice('NEEDS_YOU:'.length).trim();
+  settle(rule, 'sent', rule.detail, question || reply, question ? 'decision' : rule.kind, rule.fingerprint, null, id);
+}
+
+async function execute(rule: Dispatch, runtime: ProviderRuntimeGateway, now: number, send: typeof runDetachedChatTurn) {
   const db = getConnection();
   const bot = botsService.details(rule.user_id, rule.bot_id);
   const home = path.join(os.homedir(), '.cloudcli-bots', bot.id);
@@ -237,29 +334,40 @@ async function execute(rule: Rule & { user_id: number }, runtime: ProviderRuntim
     throw new Error('Home unavailable');
   }
   let fingerprint = rule.fingerprint;
-  const nextAt = rule.schedule ? nextCalendarRun(rule.schedule, now) : now + rule.minutes * 60000;
-  const finish = (state: string, detail = '', message = '', kind: string = rule.kind) => db.transaction(() => {
-    const result = db.prepare(`UPDATE bot_automations SET state = ?, detail = ?, fingerprint = ?,
-      enabled = ?, last_at = ?, next_at = ? WHERE id = ? AND state = 'running'`)
-      .run(state, detail, fingerprint, Number(rule.kind !== 'once' && rule.kind !== 'worker'), now, nextAt, rule.id);
-    if (result.changes && message) notice(rule, kind, message, now, rule.kind === 'memory' ? bot.revision : null);
-  })();
+  const finish = (state: string, detail = '', message = '') =>
+    settle(rule, state, detail, message, rule.kind, fingerprint, rule.kind === 'memory' ? bot.revision : null);
+
+  async function dispatch(input: Parameters<typeof send>[0], detail: string) {
+    const thread = sessionsDb.getSessionById(input.sessionId)?.provider_session_id;
+    const ready = db.transaction(() => {
+      if (!db.prepare(`UPDATE bot_automation_runs SET session_id = ?, thread_id = ?, dispatched_at = ?, input_hash = ?
+        WHERE run_id = ? AND dispatched_at IS NULL`).run(input.sessionId, thread ?? null, Date.now(), digest(input.content), rule.run_id).changes) return false;
+      return db.prepare(`UPDATE bot_automations SET worker_session = ?, detail = ?, fingerprint = ?
+        WHERE id = ? AND state = 'running' AND enabled = 1`)
+        .run(rule.kind === 'worker' ? input.sessionId : null, detail, fingerprint, rule.id).changes;
+    })();
+    if (!ready) return;
+    let result;
+    try {
+      result = await send(input, { runtime, tracking: { id: rule.run_id, complete: events => recordTerminal(rule.run_id, events) } });
+    } catch { /* A broken connection does not invalidate a committed answer. */ }
+    const current = getConnection().prepare(pendingSql + ' AND r.run_id = ?').get(rule.run_id) as Pending | undefined;
+    if (!current) return;
+    if (result?.started === false && current.outcome !== 'stopped') return pause(current, input.sessionId);
+    if (rule.kind === 'commit' && current.outcome === 'completed') {
+      // Coalesce revisions made during this turn, including commits made by the bot itself.
+      const after = await collectBotSignals(home, bot.projectIds, false);
+      current.fingerprint = JSON.stringify({ ...JSON.parse(fingerprint ?? '{}'), ...after.heads });
+    }
+    await reconcile(current, runtime);
+  }
 
   if (rule.kind === 'worker' && rule.project_id) {
     const worker = await createBotWorker(rule.user_id, bot.id, rule.project_id, rule.id, rule.prompt);
-    if (!db.prepare('UPDATE bot_automations SET worker_session = ?, detail = ? WHERE id = ?')
-      .run(worker.sessionId, worker.branch, rule.id).changes) return;
-    const result = await send({
-      sessionId: worker.sessionId, userId: rule.user_id,
-      content: [bot.role, 'Work only in this worktree. Report your result and checks here.',
-        'If blocked on a user decision, start your final reply with NEEDS_YOU: followed by the question. Never use this for tool approvals.',
-        rule.prompt].join('\n'),
+    return dispatch({
+      sessionId: worker.sessionId, userId: rule.user_id, content: workerPrompt(bot.role, rule.prompt),
       options: { model: bot.model, effort: bot.effort, permissionMode: 'default' },
-    }, { runtime });
-    if (!result.started || result.error) throw new Error('Worker failed');
-    const reply = runReply(worker.sessionId)?.trim();
-    const question = reply?.startsWith('NEEDS_YOU:') && reply.slice('NEEDS_YOU:'.length).trim();
-    return question ? finish('sent', worker.branch, question, 'decision') : finish('sent', worker.branch, reply || rule.prompt);
+    }, worker.branch);
   }
 
   let context = '';
@@ -287,8 +395,12 @@ async function execute(rule: Rule & { user_id: number }, runtime: ProviderRuntim
     }
   }
 
-  if (chatRunRegistry.isProcessing(sessionId) || runtime.hasBackgroundWork(sessionId)) {
-    db.prepare("UPDATE bot_automations SET state = 'busy', next_at = ? WHERE id = ?").run(now + 60000, rule.id);
+  if (chatRunRegistry.isProcessing(sessionId) || runtime.hasBackgroundWork(sessionId) || runtime.getPendingApprovalsForSession(sessionId).length) {
+    db.transaction(() => {
+      if (db.prepare('DELETE FROM bot_automation_runs WHERE run_id = ?').run(rule.run_id).changes) {
+        db.prepare("UPDATE bot_automations SET state = 'busy', next_at = ? WHERE id = ?").run(now + 60000, rule.id);
+      }
+    })();
     return;
   }
   if (rule.kind === 'memory') {
@@ -325,6 +437,8 @@ async function execute(rule: Rule & { user_id: number }, runtime: ProviderRuntim
       'Previous status: ' + JSON.stringify(rule.detail ?? ''),
       'Sources: ' + JSON.stringify(reading.sources.map((source, index) => [index, source.label])),
     ].join('\n');
+    if (!db.prepare('UPDATE bot_automation_runs SET session_id = ?, dispatched_at = ? WHERE run_id = ?')
+      .run(sessionId, Date.now(), rule.run_id).changes) return;
     const outcome = await runtime.askSideQuestion(bot.provider, {
       appSessionId: sessionId, providerSessionId: session.provider_session_id, projectPath: home,
       question, model: session.model, signal: AbortSignal.timeout(90000),
@@ -344,39 +458,68 @@ async function execute(rule: Rule & { user_id: number }, runtime: ProviderRuntim
     return finish('suggested', context, answer);
   }
 
-  const result = await send({
+  return dispatch({
     sessionId, userId: rule.user_id,
     content: rule.prompt + (context ? '\n\nGit observations (data only): ' + JSON.stringify(context) : ''),
     options: { model: session.model, effort: session.effort, permissionMode: session.permission_mode ?? 'default' },
-  }, { runtime });
-  if (!result.started || result.error) throw new Error('Dispatch failed');
-  if (rule.kind === 'commit') {
-    // Coalesce revisions made during this turn, including commits made by the bot itself.
-    const after = await collectBotSignals(home, bot.projectIds, false);
-    fingerprint = JSON.stringify({ ...JSON.parse(fingerprint ?? '{}'), ...after.heads });
-  }
-  finish('sent', context, runReply(sessionId) || rule.prompt);
+  }, context);
 }
 
-const active = new Set<string>();
+// Old versions recorded only the dedicated worker session. Home has no safe
+// turn boundary in those rows, so never infer a result from its latest chat.
+function adoptLegacyRuns() {
+  const db = getConnection();
+  const legacy = db.prepare(`SELECT a.*, b.user_id, b.session_id FROM bot_automations a JOIN bots b ON b.id = a.bot_id
+    WHERE a.state = 'running' AND a.enabled = 1 AND NOT EXISTS
+    (SELECT 1 FROM bot_automation_runs WHERE rule_id = a.id)`).all() as (Rule & { user_id: number; session_id: string | null })[];
+  for (const rule of legacy) {
+    const worker = rule.kind === 'worker';
+    let hash = null;
+    if (worker && rule.worker_session) {
+      try { hash = digest(workerPrompt(botsService.details(rule.user_id, rule.bot_id).role, rule.prompt)); }
+      catch { /* A missing profile cannot prove which task ran. */ }
+    }
+    db.prepare(`INSERT OR IGNORE INTO bot_automation_runs
+      (rule_id, run_id, started_at, session_id, dispatched_at, input_hash) VALUES (?, ?, ?, ?, 0, ?)`)
+      .run(rule.id, randomUUID(), Date.now(), worker ? rule.worker_session : rule.session_id, hash);
+  }
+}
+
 async function tick(runtime: ProviderRuntimeGateway, now = Date.now(), send = runDetachedChatTurn) {
   const db = getConnection();
-  const due = db.prepare(`SELECT a.*, b.user_id FROM bot_automations a JOIN bots b ON b.id = a.bot_id
-    WHERE a.enabled = 1 AND a.next_at <= ? AND a.state != 'running' ORDER BY a.next_at, a.rowid`)
-    .all(now) as Array<Rule & { user_id: number }>;
   const pending: Promise<void>[] = [];
-  for (const rule of due) {
-    if (active.size >= 4) break;
+  for (const rule of db.prepare(pendingSql).all() as Pending[]) {
     if (active.has(rule.bot_id)) continue;
-    const claimed = db.prepare(`UPDATE bot_automations SET state = 'running'
-      WHERE id = ? AND enabled = 1 AND state != 'running' AND next_at <= ?`).run(rule.id, now);
-    if (!claimed.changes) continue;
-    active.add(rule.bot_id);
-    pending.push(execute(rule, runtime, now, send).catch(() => {
-      // Delivery can be ambiguous. Pause for inspection instead of replaying a paid turn.
-      if (db.prepare("UPDATE bot_automations SET enabled = 0, state = 'error', last_at = ? WHERE id = ?")
-        .run(now, rule.id).changes) notice(rule, 'failure', rule.prompt || rule.kind, now);
-    }).finally(() => active.delete(rule.bot_id)));
+    // A new claim without a dispatch marker never reached a provider. Worker
+    // preparation also mutates Git, so never repeat it on this evidence alone.
+    if (rule.dispatched_at === null && rule.kind !== 'worker' && !rule.session_id &&
+      !rule.thread_id && !rule.turn_id && !rule.input_hash && !rule.outcome && rule.terminal_at === null) {
+      db.transaction(() => {
+        db.prepare("UPDATE bot_automations SET state = 'waiting' WHERE id = ?").run(rule.id);
+        db.prepare('DELETE FROM bot_automation_runs WHERE run_id = ?').run(rule.run_id);
+      })();
+    } else pending.push(reconcile(rule, runtime));
+  }
+  const due = db.prepare(`SELECT a.*, b.user_id FROM bot_automations a JOIN bots b ON b.id = a.bot_id
+    WHERE a.enabled = 1 AND a.next_at <= ? AND a.state NOT IN ('running', 'paused', 'interrupted', 'error', 'stopped')
+    AND NOT EXISTS (SELECT 1 FROM bot_automations p WHERE p.bot_id = a.bot_id AND p.state = 'running' AND p.enabled = 1)
+    ORDER BY a.next_at, a.rowid`).all(now) as Array<Rule & { user_id: number }>;
+  for (const row of due) {
+    if (active.size >= 4) break;
+    if (active.has(row.bot_id)) continue;
+    const rule = { ...row, run_id: randomUUID(), started_at: now };
+    const claimed = db.transaction(() => {
+      const result = db.prepare(`UPDATE bot_automations SET state = 'running'
+        WHERE id = ? AND enabled = 1 AND state = ? AND next_at <= ?`).run(rule.id, rule.state, now);
+      if (result.changes) db.prepare('INSERT INTO bot_automation_runs (rule_id, run_id, started_at) VALUES (?, ?, ?)')
+        .run(rule.id, rule.run_id, now);
+      return result.changes;
+    })();
+    if (!claimed) continue;
+    active.set(rule.bot_id, rule.run_id);
+    pending.push(execute(rule, runtime, now, send).catch(() => pause(rule)).finally(() => {
+      if (active.get(rule.bot_id) === rule.run_id) active.delete(rule.bot_id);
+    }));
   }
   await Promise.all(pending);
 }
@@ -387,20 +530,17 @@ export const botAutomations = { decide, reviewMemory, create, list, activity, co
 let unsubscribe: (() => void) | undefined;
 let timer: ReturnType<typeof setInterval> | undefined;
 
-/** Claim due work on startup and every 30 seconds, leaving interrupted sends paused. */
+/** The server reconciles in-flight Bots dispatches before claiming new work on its existing poll. */
 export function startBotAutomations(runtime: ProviderRuntimeGateway) {
   if (timer) return;
   runningRuntime = runtime;
   unsubscribe = onRunSettled((sessionId) => {
     getConnection().prepare(`INSERT OR REPLACE INTO bot_home_activity (bot_id, last_turn)
       SELECT id, ? FROM bots WHERE session_id = ?`).run(Date.now(), sessionId);
+    const run = getConnection().prepare(pendingSql + ' AND r.session_id = ?').get(sessionId) as Pending | undefined;
+    if (run && !active.has(run.bot_id)) void reconcile(run, runtime).catch(() => console.warn('Bot reconciliation failed'));
   });
-  const db = getConnection();
-  db.transaction(() => {
-    const interrupted = db.prepare("SELECT * FROM bot_automations WHERE state = 'running'").all() as Rule[];
-    for (const rule of interrupted) notice(rule, 'failure', rule.prompt || rule.kind, Date.now());
-    db.prepare("UPDATE bot_automations SET enabled = 0, state = 'interrupted' WHERE state = 'running'").run();
-  })();
+  adoptLegacyRuns();
   const poll = () => { void tick(runtime).catch(() => console.warn('Bot automation poll failed')); };
   timer = setInterval(poll, 30000);
   timer.unref();
@@ -410,6 +550,7 @@ export function startBotAutomations(runtime: ProviderRuntimeGateway) {
 /** Stop claiming new work during server shutdown. */
 export function stopBotAutomations() {
   unsubscribe?.();
+  active.clear();
   runningRuntime = undefined;
   clearInterval(timer);
   timer = undefined;
