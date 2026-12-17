@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, test, vi } from 'vitest';
 
 import { BotCatalogProvider, BotChatTabs, BotList } from '@/modules/bots';
@@ -18,6 +18,21 @@ beforeEach(() => {
   vi.spyOn(api.providers, 'models').mockImplementation(async () => ok({ models: {
     OPTIONS: [{ value: 'test-model', label: 'Demo', effort: { values: [{ value: 'high' }, { value: 'low' }] } }],
   } }));
+});
+
+test('role presets are labelled as a group and preserve a custom bot name', async () => {
+  vi.spyOn(api.bots, 'list').mockResolvedValue(ok([]));
+  render(<BotCatalogProvider><BotList onOpen={vi.fn()} /></BotCatalogProvider>);
+  const create = screen.getByRole('button', { name: 'create' });
+  await waitFor(() => assert.ok(!create.hasAttribute('disabled')));
+  fireEvent.click(create);
+  const presets = screen.getByRole('group', { name: 'templates.label' });
+  assert.equal(within(presets).getAllByRole('button').length, 3);
+  fireEvent.change(screen.getByLabelText('name'), { target: { value: 'My bot' } });
+  fireEvent.click(within(presets).getByRole('button', { name: 'templates.planner' }));
+  assert.ok(screen.getByDisplayValue('My bot'));
+  assert.ok(screen.getByDisplayValue('templates.plannerRole'));
+  assert.equal(screen.queryByRole('group', { name: 'templates.label' }), null);
 });
 
 test('creating a bot opens its Home Chat and reopening it keeps the same session', async () => {
@@ -122,5 +137,27 @@ test('a bot can opt into proactive checks and open an unsolicited Home Chat mess
   assert.equal(checkbox.checked, false);
   fireEvent.click(checkbox);
   fireEvent.click(screen.getByRole('button', { name: 'add' }));
-  await waitFor(() => assert.deepEqual(create.mock.calls[0], ['a', { kind: 'look', prompt: '', minutes: 60, proactive: true }]));
+  await waitFor(() => assert.deepEqual(create.mock.calls[0], ['a', {
+    kind: 'look', prompt: '', minutes: 60, proactive: true, cadence: '4h', weekdaysOnly: true,
+    zone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+  }]));
+});
+
+test('suggestions can be previewed and dismissed without sending a chat', async () => {
+  vi.spyOn(api.bots, 'list').mockResolvedValue(ok([bot]));
+  vi.spyOn(api.bots, 'chats').mockResolvedValue(ok([]));
+  vi.mocked(api.bots.activity).mockImplementation(async () => ok([{ botId: 'a', unread: 1, suggestionId: 'one' }]));
+  const data = { approvals: [], notices: [], rules: [], projects: [],
+    suggestions: [{ id: 'one', title: 'Check the release', why: 'CI failed', ask: 'Investigate the check' }] };
+  vi.spyOn(api.bots, 'automations').mockImplementation(async () => ok(data));
+  const decide = vi.spyOn(api.bots, 'decide').mockResolvedValue(ok({ ...data, suggestions: [] }));
+  const open = vi.fn();
+  render(<BotCatalogProvider><BotChatTabs project={{ projectId: 'p', displayName: 'Bot', fullPath: '/bot' }}
+    session={{ id: 'chat1' }} onOpen={open} onRefresh={vi.fn()} /></BotCatalogProvider>);
+  fireEvent.click(await screen.findByText(/Check the release/));
+  fireEvent.click(await screen.findByText('preview'));
+  assert.ok(screen.getByText('Investigate the check'));
+  fireEvent.click(screen.getByRole('button', { name: 'reject' }));
+  await waitFor(() => assert.deepEqual(decide.mock.calls, [['a', 'one', 'dismiss']]));
+  assert.equal(open.mock.calls.length, 0);
 });
