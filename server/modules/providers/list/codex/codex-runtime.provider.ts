@@ -68,6 +68,37 @@ const PROGRESSIVE_CODEX_ITEM_TYPES = new Set(['command_execution', 'mcp_tool_cal
 // Codex emits this advisory as a completed error item even when the turn succeeds.
 const INSTRUCTION_BUDGET_WARNING = /^Combined user instructions use \d+ bytes, above the \d+-byte `project_doc_max_bytes` setting\./;
 
+// Codex retries a dropped or overloaded response stream inside the same turn
+// and reports each attempt as a top-level `Reconnecting... N/M (reason)` error
+// event. The process and turn are still alive, so the attempt is run progress.
+const CODEX_RECONNECT_NOTICE = /^Reconnecting\.\.\.\s*(\d+)\/(\d+)\b([\s\S]*)$/i;
+// After its WebSocket attempts run out, Codex reports the switch as a completed
+// error item and starts a new round of attempts over HTTPS in the same turn.
+const CODEX_TRANSPORT_FALLBACK_NOTICE = /^Falling back from WebSockets to HTTPS transport\.([\s\S]*)$/i;
+const MAX_RECONNECT_REASON_LENGTH = 300;
+
+// The cause is Codex's own wrapped transport/provider message. Drop the
+// generic wrapper so the visible detail names the cause, e.g. an overload.
+function describeReconnectCause(text: string): string | null {
+  const cause = text.trim()
+    .replace(/^\(([\s\S]*)\)$/, '$1')
+    .replace(/^stream disconnected before completion:\s*/i, '')
+    .trim();
+  return cause ? cause.slice(0, MAX_RECONNECT_REASON_LENGTH) : null;
+}
+
+function describeCodexReconnect(event: { type: string; message?: unknown; item?: { type?: string; message?: unknown } }): { text: string; detail: string | null } | null {
+  if (event.type === 'error' && typeof event.message === 'string') {
+    const match = CODEX_RECONNECT_NOTICE.exec(event.message.trim());
+    return match ? { text: `Reconnecting ${match[1]}/${match[2]}`, detail: describeReconnectCause(match[3]) } : null;
+  }
+  if (event.type === 'item.completed' && event.item?.type === 'error' && typeof event.item.message === 'string') {
+    const match = CODEX_TRANSPORT_FALLBACK_NOTICE.exec(event.item.message.trim());
+    return match ? { text: 'Reconnecting over HTTPS', detail: describeReconnectCause(match[1]) } : null;
+  }
+  return null;
+}
+
 function readUsageNumber(value: unknown) {
   const parsed = Number(value);
   return Number.isFinite(parsed) ? parsed : 0;
@@ -335,10 +366,29 @@ async function queryCodex(
   let sawTurnCompleted = false;
   let sawAssistantMessage = false;
   let failureReported = false;
+  // A transient activity line (stream resume, in-turn reconnect) replaces the
+  // default label until the stream produces anything else.
+  let transientStatusShown = false;
   const abortController = new AbortController();
   // Session-map key: the app session id when the caller supplied one, else
   // the provider-native thread id once captured (legacy/direct API callers).
   const sessionKey = () => sessionId || capturedSessionId || null;
+
+  const showTransientStatus = (text: string, statusDetail?: string | null) => {
+    transientStatusShown = true;
+    sendMessage(ws, createNormalizedMessage({
+      kind: 'status', text, ...(statusDetail ? { statusDetail } : {}),
+      sessionId: capturedSessionId || sessionId || null, provider: 'codex',
+    }));
+  };
+  const clearTransientStatus = () => {
+    if (!transientStatusShown) return;
+    transientStatusShown = false;
+    sendMessage(ws, createNormalizedMessage({
+      kind: 'status', clearStatus: true,
+      sessionId: capturedSessionId || sessionId || null, provider: 'codex',
+    }));
+  };
 
   const reportFailure = (code: SessionRuntimeFailure['code'], error?: Error) => {
     if (failureReported) return;
@@ -486,6 +536,15 @@ async function queryCodex(
             }
           }
 
+          // Show in-turn reconnects as activity, never as a failure; any other
+          // event means the stream is producing again.
+          const reconnect = describeCodexReconnect(event);
+          if (reconnect) {
+            showTransientStatus(reconnect.text, reconnect.detail);
+            continue;
+          }
+          clearTransientStatus();
+
           // Progress events used to be dropped, so a long shell command or a
           // growing plan showed nothing until it finished. They are forwarded now;
           // every item carries a stable id, so the client replaces the row it
@@ -498,8 +557,6 @@ async function queryCodex(
           ) {
             continue;
           }
-
-          if (event.type === 'error' && /^Reconnecting\.\.\. \d+\/\d+\b/i.test(event.message)) continue;
 
           if (
             event.type === 'item.completed'
@@ -562,10 +619,7 @@ async function queryCodex(
       thread = codex.resumeThread(capturedSessionId, threadOptions);
       registerSession(sessionKey());
       sawAssistantMessage = false;
-      sendMessage(ws, createNormalizedMessage({
-        kind: 'status', text: 'Resuming Codex',
-        sessionId: capturedSessionId, provider: 'codex',
-      }));
+      showTransientStatus('Resuming Codex');
     }
 
     // Send the terminal completion event — skipped for aborted runs, whose
