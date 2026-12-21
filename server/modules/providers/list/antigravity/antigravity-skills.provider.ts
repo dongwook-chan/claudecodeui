@@ -5,7 +5,7 @@ import { SkillsProvider } from '@/modules/providers/shared/skills/skills.provide
 import type { ProviderSkill, ProviderSkillListOptions, ProviderSkillSource } from '@/shared/types.js';
 import { readObjectRecord, readOptionalString, resolveConfiguredCliExecutable, runProviderCliCommand } from '@/shared/index.js';
 
-/** Commands agy 1.5.26 handles itself; replaced by the list a live ACP session reports. */
+/** Commands agy 1.6.1 handles itself; replaced by the list a live ACP session reports. */
 let builtInCommands: Array<{ name: string; description: string }> = [
   { name: 'goal', description: 'Run until the specified goal is completely finished.' },
   { name: 'compact', description: 'Compact the conversation now (summarize history to free up the context window).' },
@@ -17,6 +17,7 @@ let builtInCommands: Array<{ name: string; description: string }> = [
   { name: 'teamwork', description: 'Invoke a team of agents to autonomously tackle large projects.' },
   { name: 'boost', description: 'Invoke the Boost multi-agent orchestrator for complex tasks.' },
   { name: 'swarm', description: '(Preview & Quota Heavy) Run a swarm: several agents working in parallel on one task.' },
+  { name: 'usage', description: 'Show session token usage and account quota' },
 ];
 
 /**

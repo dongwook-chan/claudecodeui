@@ -33,7 +33,7 @@ test('Antigravity discovers workspace and CLI user skills and installs into the 
     const listed = await providerSkillsService.listProviderSkills('antigravity', { workspacePath });
     // agy's own commands follow the skills on disk and go to the CLI as typed text.
     const builtIn = listed.filter((skill) => skill.scope === 'system');
-    assert.ok(['/goal', '/compact', '/plan'].every((command) => builtIn.some((skill) => skill.command === command)));
+    assert.ok(['/goal', '/compact', '/plan', '/usage'].every((command) => builtIn.some((skill) => skill.command === command)));
     const skills = listed.filter((skill) => skill.scope !== 'system');
     assert.deepEqual(skills.map((skill) => skill.scope).sort(), ['project', 'user']);
     assert.ok(skills.every((skill) => skill.command === '/example'));
