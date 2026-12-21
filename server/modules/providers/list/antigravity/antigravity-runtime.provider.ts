@@ -24,9 +24,11 @@ import {
   normalizeAntigravityTokenUsage,
   parseAntigravityModelVariant,
   normalizeAntigravityToolCall,
+  normalizeAntigravityToolResult,
   resolveConfiguredCliExecutable,
   SIDE_CONVERSATION_DEVELOPER_INSTRUCTIONS,
   SIDE_CONVERSATION_BOUNDARY_PROMPT,
+  withAntigravityQuestionAnswers,
 } from '@/shared/index.js';
 
 import { AntigravityAcpPermissions, AntigravityAcpTurn, AntigravityAcpUnavailable } from './antigravity-acp.provider.js';
@@ -215,20 +217,26 @@ async function runAntigravity(
   const acpMode = ACP_MODE_BY_PERMISSION_MODE[String(permissionMode)] ?? (permissionMode === 'bypassPermissions' ? null : 'default');
   if (providerSessionId) args.push('--conversation', providerSessionId);
   const requestedEffort = readStringOption(options, 'effort');
-  let modelArgs: string[];
-  try {
-    const effort = requestedEffort ?? context.readRecordedEffort?.(appSessionId ?? undefined);
-    // A legacy variant also needs catalog discovery when switching to Default.
-    modelArgs = effort && (effort !== 'default' || (resolvedModel && parseAntigravityModelVariant(resolvedModel)))
-      ? resolveAntigravityModelArgs(await context.getProviderModels(), resolvedModel, effort, !requestedEffort)
-      : resolvedModel ? ['--model', resolvedModel] : [];
-    args.push(...modelArgs);
-  } catch (error) {
-    if (startup.aborted || sideQuestion?.signal.aborted) return;
-    const resolvedError = error instanceof Error ? error : new Error(String(error));
-    reportError(resolvedError);
-    throw resolvedError;
-  }
+  const effort = requestedEffort ?? context.readRecordedEffort?.(appSessionId ?? undefined) ?? undefined;
+  const interactive = Boolean(permissions && appSessionId && writer.isWebSocketWriter && acpMode);
+  // stream-json needs the exact variant ID, read from the catalog. `agy models`
+  // takes seconds, so ACP skips it: the session's own selectors validate the
+  // family and thinking level, and an unsupported one falls back to here.
+  const addStreamModelArgs = async (): Promise<boolean> => {
+    try {
+      // A legacy variant also needs catalog discovery when switching to Default.
+      args.push(...effort && (effort !== 'default' || (resolvedModel && parseAntigravityModelVariant(resolvedModel)))
+        ? resolveAntigravityModelArgs(await context.getProviderModels(), resolvedModel, effort, !requestedEffort)
+        : resolvedModel ? ['--model', resolvedModel] : []);
+    } catch (error) {
+      if (startup.aborted || sideQuestion?.signal.aborted) return false;
+      const resolvedError = error instanceof Error ? error : new Error(String(error));
+      reportError(resolvedError);
+      throw resolvedError;
+    }
+    return !startup.aborted && !sideQuestion?.signal.aborted;
+  };
+  if (!interactive && !await addStreamModelArgs()) return;
   if (startup.aborted || sideQuestion?.signal.aborted) return;
   if (sideQuestion) {
     // Native permission rules override global/project auto-approval. Plan mode
@@ -285,14 +293,27 @@ async function runAntigravity(
     let sawResult = false;
     let deniedActions: unknown;
     let sawInit = false;
-    const toolSteps = new Set<number>();
-    const completedToolSteps = new Set<number>();
+    const toolSteps = new Set<string>();
+    const completedToolSteps = new Set<string>();
+    // Text written since the last tool card. The chat keeps appending deltas to
+    // one bubble until it hears the block ended, which would pull text written
+    // after a tool up above that tool's card.
+    let textBlockOpen = false;
+    let pendingThinking = '';
+    let contextUsage: { used: number; total: number } | null = null;
     const stdoutFilter = createAntigravityStdoutFilter((text) => {
       sawVisibleResponse = true;
+      textBlockOpen = true;
       for (const message of context.normalizeMessage(text, nativeSessionId ?? fallbackSessionId)) {
         writer.send(message);
       }
     });
+    const endTextBlock = () => {
+      stdoutFilter.finish();
+      if (!textBlockOpen) return;
+      textBlockOpen = false;
+      writer.send(createNormalizedMessage({ kind: 'stream_end', provider: 'antigravity', sessionId: nativeSessionId ?? fallbackSessionId }));
+    };
     const settle = (error?: Error) => {
       if (settled) return;
       settled = true;
@@ -344,37 +365,78 @@ async function runAntigravity(
           releasePendingBinding();
         }
       }
+      const sessionForRows = nativeSessionId ?? fallbackSessionId;
+      // ACP streams thinking in chunks; it becomes one row once the model moves on.
+      if (event?.event === 'step_update' && step?.step_type === 'thinking' && typeof step.text_delta === 'string') {
+        pendingThinking += step.text_delta;
+        return;
+      }
+      if (pendingThinking && (event?.event === 'step_update' || event?.event === 'result')) {
+        const content = pendingThinking.trim();
+        pendingThinking = '';
+        if (content) {
+          endTextBlock();
+          writer.send(createNormalizedMessage({
+            kind: 'thinking', role: 'assistant', provider: 'antigravity', sessionId: sessionForRows, content,
+          }));
+        }
+      }
+      if (event?.event === 'context_usage' && typeof event.used === 'number' && typeof event.size === 'number') {
+        contextUsage = { used: event.used, total: event.size };
+        writer.send(createNormalizedMessage({
+          kind: 'status', text: 'token_budget', provider: 'antigravity', sessionId: sessionForRows,
+          tokenBudget: { used: contextUsage.used, total: contextUsage.total },
+        }));
+        return;
+      }
       if (event?.event === 'step_update' && step?.step_type === 'agent_response'
         && typeof step.text_delta === 'string') {
         stdoutFilter.write(step.text_delta);
       }
-      if (event?.event === 'step_update' && step?.step_type === 'tool' && Number.isSafeInteger(step.step_index)) {
-        const index = step.step_index as number;
+      // stream-json numbers tool steps like the transcript; ACP names each call.
+      const toolKey = typeof step?.tool_call_id === 'string' && step.tool_call_id
+        ? step.tool_call_id
+        : Number.isSafeInteger(step?.step_index) ? String(step?.step_index) : null;
+      if (event?.event === 'step_update' && step?.step_type === 'tool' && toolKey) {
         const tool = readObjectRecord(step.tool_info);
-        const resultId = `${appSessionId ?? nativeSessionId ?? fallbackSessionId}-${index}`;
+        const resultId = `${appSessionId ?? nativeSessionId ?? fallbackSessionId}-${toolKey}`;
         const toolId = `${resultId}-call`;
-        if (tool && !toolSteps.has(index)) {
-          toolSteps.add(index);
-          const toolName = readStringOption(tool, 'name') ?? readStringOption(step, 'tool_name') ?? 'Antigravity Tool';
+        const nativeName = tool ? readStringOption(tool, 'name') ?? readStringOption(step, 'tool_name') ?? 'Antigravity Tool' : '';
+        const done = step.state === 'DONE';
+        const error = readObjectRecord(tool?.error);
+        const output = typeof tool?.output === 'string' ? tool.output : readStringOption(error ?? {}, 'message') ?? '';
+        // A question card is drawn once answered, with the answers folded in.
+        const waitsForAnswer = nativeName === 'ask_question' && !done;
+        if (tool && !toolSteps.has(toolKey) && !waitsForAnswer) {
+          toolSteps.add(toolKey);
+          endTextBlock();
+          const normalizedTool = normalizeAntigravityToolCall(nativeName, tool.parameters, 'native');
           writer.send(createNormalizedMessage({
-            id: toolId, kind: 'tool_use', provider: 'antigravity', sessionId: nativeSessionId ?? fallbackSessionId,
-            toolId, ...normalizeAntigravityToolCall(toolName, tool.parameters, 'live'),
+            id: toolId, kind: 'tool_use', provider: 'antigravity', sessionId: sessionForRows,
+            toolId, ...normalizedTool,
+            ...(nativeName === 'ask_question' && !error && {
+              toolInput: withAntigravityQuestionAnswers(normalizedTool.toolInput, output),
+            }),
           }));
         }
-        if (tool && step.state === 'DONE' && !completedToolSteps.has(index)) {
-          completedToolSteps.add(index);
-          const error = readObjectRecord(tool.error);
+        if (tool && done && !completedToolSteps.has(toolKey)) {
+          completedToolSteps.add(toolKey);
+          const toolResult = normalizeAntigravityToolResult(nativeName, output, error ? 'failed' : undefined);
+          // invoke_subagent returns once the agent starts; its report comes in a later turn.
+          const launchedSubagent = nativeName === 'invoke_subagent' && !toolResult.isError && !error;
           writer.send(createNormalizedMessage({
-            id: resultId, kind: 'tool_result', provider: 'antigravity', sessionId: nativeSessionId ?? fallbackSessionId,
-            toolId, content: typeof tool.output === 'string' ? tool.output : readStringOption(error ?? {}, 'message') ?? '',
-            isError: Boolean(error),
+            id: resultId, kind: 'tool_result', provider: 'antigravity', sessionId: sessionForRows,
+            toolId, content: launchedSubagent ? '' : toolResult.content, isError: toolResult.isError || Boolean(error),
+            ...(toolResult.imagePath && { toolUseResult: { imagePath: toolResult.imagePath } }),
+            ...(launchedSubagent && { toolUseResult: { isAsync: true } }),
           }));
         }
       }
       const usage = result?.usage ?? step?.usage;
+      // The request counters describe one call; ACP also reports the context window's fill.
       if (usage) writer.send(createNormalizedMessage({
         kind: 'status', text: 'token_budget', provider: 'antigravity', sessionId: nativeSessionId ?? fallbackSessionId,
-        tokenBudget: normalizeAntigravityTokenUsage(usage),
+        tokenBudget: { ...normalizeAntigravityTokenUsage(usage), ...contextUsage },
       }));
       if (event?.event === 'result' && result) {
         sawResult = true;
@@ -491,8 +553,7 @@ async function runAntigravity(
       terminateAntigravityProcess(child, dependencies.abortTimeoutMs);
     });
     if (interactive && appSessionId && permissions) {
-      // Use the same native selection if ACP later falls back to stream-json.
-      const [, model, , effort] = modelArgs;
+      const model = resolvedModel;
       const endAcpInput = () => {
         if (child.exited || child.acpExitTimer) return;
         child.acpExitTimer = setTimeout(
@@ -527,12 +588,11 @@ async function runAntigravity(
     }
   });
 
-  const interactive = Boolean(permissions && appSessionId && writer.isWebSocketWriter && acpMode);
   try {
     await runAttempt(interactive);
   } catch (error) {
     if (!interactive || !(error instanceof AntigravityAcpUnavailable)) throw error;
-    if (!startup.aborted) await runAttempt(false);
+    if (!startup.aborted && await addStreamModelArgs()) await runAttempt(false);
   }
 }
 

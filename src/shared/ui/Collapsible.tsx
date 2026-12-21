@@ -78,10 +78,18 @@ export const CollapsibleTrigger = React.forwardRef<HTMLButtonElement, React.Butt
 );
 CollapsibleTrigger.displayName = 'CollapsibleTrigger';
 
-/** Body slot of Collapsible, used by the chat module and the shared Reasoning primitive. */
+/**
+ * Body slot of Collapsible, used by the chat module and the shared Reasoning primitive.
+ *
+ * The body mounts on first open and then stays mounted, so closing still
+ * animates. A long transcript holds hundreds of closed diffs, outputs and
+ * thoughts; rendering them all up front is what made scrolling stutter.
+ */
 export const CollapsibleContent = React.forwardRef<HTMLDivElement, React.HTMLAttributes<HTMLDivElement>>(
   ({ className, children, ...props }, ref) => {
     const { open } = useCollapsible();
+    const [hasOpened, setHasOpened] = React.useState(open);
+    if (open && !hasOpened) setHasOpened(true);
 
     return (
       <div
@@ -95,7 +103,7 @@ export const CollapsibleContent = React.forwardRef<HTMLDivElement, React.HTMLAtt
         {...props}
       >
         <div className="overflow-hidden">
-          {children}
+          {hasOpened ? children : null}
         </div>
       </div>
     );

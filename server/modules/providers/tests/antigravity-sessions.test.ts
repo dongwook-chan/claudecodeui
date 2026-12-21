@@ -83,13 +83,19 @@ test('AGY restored tool rows decode native argument wrappers and retain metadata
     const history = await new AntigravitySessionsProvider().fetchHistory('app', { transcriptPath: transcript });
     const toolUses = history.messages.filter((message) => message.kind === 'tool_use');
     const toolResults = history.messages.filter((message) => message.kind === 'tool_result');
+    // The short transcript serializes each argument; rows carry the decoded values.
+    const decodedEdit = {
+      TargetFile: '/project/a b.ts', TargetContent: '"kept quotes"', ReplacementContent: 'replace\nwith two lines\n', AllowMultiple: false,
+    };
+    const decodedWrite = { Path: '/project/empty.txt', Content: '', Overwrite: false };
     assert.deepEqual(toolUses.map(({ toolName, toolInput }) => [toolName, toolInput]), [
-      ['Bash', { ...command, command: shell, description: 'Print two words' }],
-      ['Read', { ...read, file_path: '/project/a b.ts' }],
-      ['Edit', { ...edit, file_path: '/project/a b.ts', old_string: '"kept quotes"', new_string: 'replace\nwith two lines\n' }],
-      ['Write', { ...write, file_path: '/project/empty.txt', content: '' }],
-      ['write_file', append],
-      ['multi_replace_file_content', multi],
+      ['Bash', { CommandLine: shell, toolSummary: 'Print two words', WaitMsBeforeAsync: 500, command: shell, description: 'Print two words' }],
+      ['Read', { Path: '/project/a b.ts', StartLine: 3, file_path: '/project/a b.ts', offset: 3 }],
+      ['Edit', { ...decodedEdit, file_path: '/project/a b.ts', old_string: '"kept quotes"', new_string: 'replace\nwith two lines\n' }],
+      ['Write', { ...decodedWrite, file_path: '/project/empty.txt', content: '' }],
+      // Appended text is the file's new tail, drawn as added lines.
+      ['Edit', { ...decodedWrite, Append: true, file_path: '/project/empty.txt', old_string: '', new_string: '' }],
+      ['multi_replace_file_content', { TargetFile: '/project/a b.ts', ReplacementChunks: [{ TargetContent: 'first' }] }],
       ['run_command', '{"CommandLine":'],
       ['run_command', clippedCommand],
     ]);
@@ -785,4 +791,40 @@ test('review-6 regression: history metadata cannot index a partial-only transcri
       assert.ok(sessionsDb.getSessionById('partial-only'));
     });
   } finally { restore(); await rm(root, { recursive: true, force: true }); }
+});
+
+test('AGY titles replace names cut from the first prompt but never a rename', { concurrency: false }, async () => {
+  const tempRoot = await mkdtemp(path.join(os.tmpdir(), 'antigravity-titles-'));
+  const workspacePath = path.join(tempRoot, 'workspace');
+  const restoreHomeDir = patchHomeDir(tempRoot);
+  try {
+    await mkdir(workspacePath, { recursive: true });
+    const annotations = path.join(tempRoot, '.gemini', 'antigravity-cli', 'annotations');
+    await mkdir(annotations, { recursive: true });
+    const history: string[] = [];
+    for (const id of ['agy-new', 'agy-app', 'agy-renamed']) {
+      await writeAntigravityTranscript(tempRoot, id);
+      history.push(JSON.stringify({ display: 'Fix Antigravity history please', workspace: workspacePath, conversationId: id }));
+    }
+    await writeFile(path.join(tempRoot, '.gemini', 'antigravity-cli', 'history.jsonl'), `${history.join('\n')}\n`);
+    // Text format escapes: a quote, a backslash and UTF-8 written as octal bytes.
+    await writeFile(path.join(annotations, 'agy-new.pbtxt'), 'title:"Fix \\"History\\" \\\\ \\320\\237\\321\\200\\320\\270"\n');
+    await writeFile(path.join(annotations, 'agy-app.pbtxt'), 'title:"History Repair"\n');
+    await writeFile(path.join(annotations, 'agy-renamed.pbtxt'), 'title:"History Repair"\n');
+
+    await withIsolatedDatabase(async () => {
+      sessionsDb.createAppSession('app-row', 'antigravity', workspacePath, 'Fix Antigravity history please');
+      sessionsDb.assignProviderSessionId('app-row', 'agy-app');
+      sessionsDb.createSession('agy-renamed', 'antigravity', workspacePath, 'My own name');
+      await new AntigravitySessionSynchronizer().synchronize();
+
+      assert.equal(sessionsDb.getSessionById('agy-new')?.custom_name, 'Fix "History" \\ При');
+      const app = sessionsDb.getSessionByProviderSessionId('agy-app');
+      assert.equal(app?.custom_name, 'History Repair');
+      assert.equal(sessionsDb.getSessionById('agy-renamed')?.custom_name, 'My own name');
+    });
+  } finally {
+    restoreHomeDir();
+    await rm(tempRoot, { recursive: true, force: true });
+  }
 });

@@ -2,7 +2,7 @@ import { memo, useMemo, useState } from 'react';
 import { ChevronRight } from 'lucide-react';
 
 import type { ChatMessage, ClaudePermissionSuggestion, PermissionGrantResult, LLMProvider,DiffLine,DiffStats,Project,ToolGroupItem } from '@/shared/types';
-import { getToolConfig } from '@/modules/chat/tools';
+import { formatToolDisplayName, getToolConfig } from '@/modules/chat/tools';
 import MessageComponent from '@/modules/chat/transcript/MessageComponent';
 import { useIsExportingTranscript } from '@/modules/chat/context/TranscriptRenderContext';
 import { DiffStatsBadge } from '@/modules/chat/tools/DiffStatsBadge';
@@ -93,7 +93,7 @@ function ToolGroupContainer({
   const [isExpanded, setIsExpanded] = useState(false);
   const showChildren = isExpanded || isExporting;
   const config = getToolConfig(group.toolName).input;
-  const label = config.label || group.toolName;
+  const label = config.label || formatToolDisplayName(group.toolName);
   const borderClass = config.colorScheme?.border || 'border-border';
   const iconClass = config.colorScheme?.icon || 'text-muted-foreground';
   const icon = getToolGroupIcon(config.icon, group.toolName);

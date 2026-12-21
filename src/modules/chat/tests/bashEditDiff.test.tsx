@@ -72,15 +72,22 @@ const ONLY_TOO_LARGE = {
 
 const NO_DIFF = { stdout: 'hello', stderr: '', interrupted: false, isImage: false, noOutputExpected: false };
 
+// A section's body mounts on first open, so these checks open every file block first.
+const expandAll = <T extends { container: HTMLElement }>(rendered: T): T => {
+  rendered.container.querySelectorAll('button[aria-expanded="false"]').forEach((button) => fireEvent.click(button));
+  return rendered;
+};
+
 const renderBash = (
   toolUseResult: unknown,
   {
     command = "sed -i 's/two/TWO/' g.txt",
     onFileOpen,
     projectRoot,
-  }: { command?: string; onFileOpen?: (path: string) => void; projectRoot?: string } = {},
+    expand = true,
+  }: { command?: string; onFileOpen?: (path: string) => void; projectRoot?: string; expand?: boolean } = {},
 ) =>
-  render(
+  (expand ? expandAll : <T,>(rendered: T) => rendered)(render(
     <ToolRenderer
       toolName="Bash"
       toolInput={JSON.stringify({ command })}
@@ -90,7 +97,7 @@ const renderBash = (
       onFileOpen={onFileOpen}
       selectedProject={projectRoot ? { projectId: 'p1', displayName: 'repo', fullPath: projectRoot } : null}
     />,
-  );
+  ));
 
 const textOf = (toolUseResult: unknown) => renderBash(toolUseResult).container.textContent ?? '';
 
@@ -167,7 +174,7 @@ describe('what a Bash command changed', () => {
   });
 
   it('keeps every file block collapsed until it is opened, like an Edit row', () => {
-    const { container } = renderBash(CREATED_AND_DELETED);
+    const { container } = renderBash(CREATED_AND_DELETED, { expand: false });
     const sections = fileSections(container);
 
     expect(sections).toHaveLength(3);
@@ -415,11 +422,11 @@ describe('a live Bash result reaching the transcript', () => {
 
   it('shows the diff under the command row', () => {
     const [message] = normalizedToChatMessages(liveRows);
-    const { container } = render(
+    const { container } = expandAll(render(
       <UiPreferencesProvider>
         <MessageComponent message={message} prevMessage={null} createDiff={() => []} provider="claude" />
       </UiPreferencesProvider>,
-    );
+    ));
 
     expect(container.textContent).toContain("sed -i 's/two/TWO/' g.txt");
     expect(diffLineTexts(container)).toContain('+TWO');

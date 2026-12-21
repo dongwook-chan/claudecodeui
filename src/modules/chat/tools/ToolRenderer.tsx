@@ -13,6 +13,7 @@ import { TodoListContent } from '@/modules/chat/tools/ContentRenderers/TodoListC
 import { TaskListContent } from '@/modules/chat/tools/ContentRenderers/TaskListContent';
 import { TextContent } from '@/modules/chat/tools/ContentRenderers/TextContent';
 import { QuestionAnswerContent } from '@/modules/chat/tools/ContentRenderers/QuestionAnswerContent';
+import { GeneratedImageContent } from '@/modules/chat/tools/ContentRenderers/GeneratedImageContent';
 import { PlanDisplay } from '@/modules/chat/tools/PlanDisplay';
 import { ToolStatusBadge } from '@/modules/chat/tools/ToolStatusBadge';
 import { DiffStatsBadge } from '@/modules/chat/tools/DiffStatsBadge';
@@ -40,7 +41,7 @@ function getToolCategory(toolName: string): string {
   if (['Edit', 'Write', 'ApplyPatch'].includes(toolName)) return 'edit';
   if (['Grep', 'Glob'].includes(toolName)) return 'search';
   if (toolName === 'Bash') return 'bash';
-  if (['TodoWrite', 'TodoRead'].includes(toolName)) return 'todo';
+  if (['TodoWrite', 'TodoRead', 'update_steps'].includes(toolName)) return 'todo';
   if (['TaskCreate', 'TaskUpdate', 'TaskList', 'TaskGet'].includes(toolName)) return 'task';
   if (toolName === 'Task') return 'agent';
   if (toolName === 'exit_plan_mode' || toolName === 'ExitPlanMode') return 'plan';
@@ -302,6 +303,12 @@ export const ToolRenderer: React.FC<ToolRendererProps> = memo(({
 
       case 'task':
         contentComponent = <TaskListContent content={contentProps.content || ''} />;
+        break;
+
+      case 'generated-image':
+        contentComponent = contentProps.imagePath
+          ? <GeneratedImageContent imagePath={contentProps.imagePath} alt={contentProps.alt || 'Generated image'} />
+          : <TextContent content={contentProps.content || ''} format="plain" />;
         break;
 
       case 'question-answer':

@@ -122,10 +122,13 @@ export function useProjectSlashCommands(
         const skillCommands = dedupeProviderSkills(skillsData?.data?.skills || [])
           .map(mapSkillToSlashCommand);
         const allCommands: SlashCommand[] = [
-          ...((data.builtIn || []) as SlashCommand[]).map((command) => ({
-            ...command,
-            type: 'built-in',
-          })),
+          // `/memory` edits CLAUDE.md, which only Claude reads.
+          ...((data.builtIn || []) as SlashCommand[])
+            .filter((command) => provider === 'claude' || command.name !== '/memory')
+            .map((command) => ({
+              ...command,
+              type: 'built-in',
+            })),
           ...skillCommands,
           ...((data.custom || []) as SlashCommand[]).map((command) => ({
             ...command,
