@@ -151,10 +151,11 @@ test('AGY live tool events select the shared rows and preserve literal argument 
   const results = messages.filter((message) => message.kind === 'tool_result');
   assert.deepEqual(calls.map(({ toolName, toolInput }) => [toolName, toolInput]), [
     ['Bash', { ...command, command: command.CommandLine, description: command.toolSummary }],
-    ['Read', { ...view, file_path: view.AbsolutePath }],
+    ['Read', { ...view, file_path: view.AbsolutePath, offset: 2, limit: 3 }],
     ['Edit', { ...edit, file_path: edit.Path, old_string: edit.Target, new_string: edit.Replacement }],
     ['Write', { ...write, file_path: write.TargetFile, content: write.CodeContent }],
-    ['mcp_example_read_file', fallback],
+    // An unmapped tool keeps its name; its JSON arguments are shown as data, not as an escaped string.
+    ['mcp_example_read_file', JSON.parse(fallback)],
   ]);
   assert.deepEqual(results.map(({ toolId }) => toolId), calls.map(({ toolId }) => toolId));
   assert.equal(results[0]?.content, 'tool output');
@@ -699,6 +700,7 @@ function createAcpHarness(
   options: AnyRecord = {},
   configOptions: AnyRecord[] = [],
   sessionExtra: AnyRecord = {},
+  contextOverrides: Partial<ProviderRuntimeContext> = {},
 ) {
   const child = createFakeProcess();
   const sent: AnyRecord[] = [];
@@ -729,6 +731,7 @@ function createAcpHarness(
       getProviderModels: async () => parseAntigravityModelsStdout(
         'gemini-4-hydrogen-high\tHydrogen (High)\ngemini-4-hydrogen-low\tHydrogen (Low)',
       ),
+      ...contextOverrides,
     }));
   const ask = (id: string, sessionId = nativeId, options = [
     { optionId: 'always', kind: 'allow_always' },
@@ -759,7 +762,8 @@ test('AGY ACP default mode exposes one-time approvals and binds the native sessi
   const pending = acp.runtime.permissions?.listPending('app') as AnyRecord[];
   assert.equal(pending.length, 2);
   assert.deepEqual(pending[0].context, { onceOnly: true });
-  assert.deepEqual(pending[0].input, { CommandLine: 'printf hello' });
+  assert.equal(pending[0].toolName, 'Bash', 'the request names the tool as its card does');
+  assert.deepEqual(pending[0].input, { CommandLine: 'printf hello', command: 'printf hello' });
   assert.equal(pending[0].answer, undefined, 'do not expose the internal resolver to clients');
   assert.deepEqual(acp.runtime.permissions?.listPending('other-app'), []);
   acp.runtime.permissions?.resolve(pending[0].requestId, { allow: true, rememberEntry: 'always' });
@@ -980,4 +984,127 @@ test('AGY bypass mode keeps the headless skip-permissions run', async () => {
   assert.equal(args.includes('acp'), false);
   assert.equal(args.includes('--dangerously-skip-permissions'), true);
   finish(child); await run;
+});
+
+test('AGY ACP streams thoughts as rows, ends text before each tool card and reports the context window', async () => {
+  const acp = createAcpHarness();
+  await tick();
+  assert.deepEqual(acp.sent.find((frame) => frame.method === 'initialize')?.params.clientCapabilities,
+    { elicitation: { form: {} } }, 'ask_question must be able to wait for a form answer');
+  const sendUpdate = (update: AnyRecord) => emitEvent(acp.child, {
+    jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'acp-native', update },
+  });
+  sendUpdate({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'Planning ' } });
+  sendUpdate({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'the listing.' } });
+  sendUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Listing first.' } });
+  sendUpdate({ sessionUpdate: 'usage_update', used: 11_101, size: 1_048_576 });
+  const tool = { toolCallId: 'call_1', name: 'run_command', args: { CommandLine: 'ls' }, rawInput: { CommandLine: 'ls' } };
+  sendUpdate({ sessionUpdate: 'tool_call', ...tool, status: 'in_progress' });
+  sendUpdate({ sessionUpdate: 'tool_call_update', ...tool, status: 'completed', rawOutput: {
+    output: 'Command exited with code 0.\n\nCommand output:\na.txt\r\nb.txt\r\n', exit_code: 0,
+  }, content: [{ type: 'content', content: { type: 'text', text: 'Command exited with code 0.\n\nCommand output:\na.txt\r\nb.txt\r\n' } }] });
+  const edit = { toolCallId: 'call_2', name: 'edit_file', args: { Path: '/p/a.txt', Target: 'a', Replacement: 'b' } };
+  sendUpdate({ sessionUpdate: 'tool_call', ...edit, rawInput: edit.args, status: 'in_progress' });
+  sendUpdate({ sessionUpdate: 'tool_call_update', ...edit, rawInput: edit.args, status: 'completed', rawOutput: {} });
+  const failed = { toolCallId: 'call_3', name: 'run_command', rawInput: { CommandLine: 'false' } };
+  sendUpdate({ sessionUpdate: 'tool_call', ...failed, status: 'in_progress' });
+  sendUpdate({ sessionUpdate: 'tool_call_update', ...failed, status: 'completed', rawOutput: {
+    output: 'Command exited with code 1.\n\nCommand output:\n', exit_code: 1,
+  } });
+  sendUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Done.' } });
+  const prompt = acp.sent.find((frame) => frame.method === 'session/prompt');
+  acp.reply(prompt?.id, { stopReason: 'end_turn', usage: { inputTokens: 40, outputTokens: 2 } });
+  await acp.run;
+
+  const rows = acp.messages.filter((message) => ['thinking', 'stream_delta', 'stream_end', 'tool_use', 'tool_result'].includes(message.kind));
+  assert.deepEqual(rows.map((message) => message.kind), [
+    'thinking', 'stream_delta', 'stream_end', 'tool_use', 'tool_result', 'tool_use', 'tool_result', 'tool_use', 'tool_result', 'stream_delta',
+  ]);
+  assert.equal(rows[0]?.content, 'Planning the listing.');
+  const results = acp.messages.filter((message) => message.kind === 'tool_result');
+  assert.deepEqual(results.map(({ content, isError }) => [content, isError]), [
+    ['a.txt\nb.txt', false], ['', false], ['Exit code 1', true],
+  ]);
+  const calls = acp.messages.filter((message) => message.kind === 'tool_use');
+  assert.equal(calls[0]?.toolId, 'app-call_1-call', 'ACP call ids keep live rows apart across turns');
+  assert.equal(calls[1]?.toolName, 'Edit');
+  const budgets = acp.messages.filter((message) => message.text === 'token_budget').map((message) => message.tokenBudget);
+  assert.deepEqual(budgets[0], { used: 11_101, total: 1_048_576 });
+  assert.equal(budgets.at(-1)?.used, 11_101, 'the final counters keep the context fill rather than one request');
+  assert.equal(budgets.at(-1)?.total, 1_048_576);
+});
+
+test('AGY ACP answers ask_question forms from the question panel and folds the answers into the card', async () => {
+  const acp = createAcpHarness();
+  await tick();
+  const sendUpdate = (update: AnyRecord) => emitEvent(acp.child, {
+    jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'acp-native', update },
+  });
+  const questions = [
+    { question: 'Which fruits?', options: ['apple', 'pear'], is_multi_select: true },
+    { question: 'Tea or coffee?', options: ['tea', 'coffee'], is_multi_select: false },
+  ];
+  const tool = { toolCallId: 'call_q', name: 'ask_question', args: { questions }, rawInput: { questions } };
+  sendUpdate({ sessionUpdate: 'tool_call', ...tool, status: 'in_progress' });
+  assert.equal(acp.messages.some((message) => message.kind === 'tool_use'), false, 'the card waits for its answers');
+  const ask = (id: string) => emitEvent(acp.child, { jsonrpc: '2.0', id, method: 'elicitation/create', params: {
+    sessionId: 'acp-native', toolCallId: 'call_q', mode: 'form', message: 'The agent has 2 questions.',
+    requestedSchema: { type: 'object', properties: {
+      q1: { type: 'array', title: 'Which fruits?', items: { anyOf: [{ const: '1', title: 'apple' }, { const: '2', title: 'pear' }] } },
+      q1_other: { type: 'string', title: 'Other' },
+      q2: { type: 'string', title: 'Tea or coffee?', oneOf: [{ const: '1', title: 'tea' }, { const: '2', title: 'coffee' }] },
+      q2_other: { type: 'string', title: 'Other' },
+    } },
+  } });
+  ask('form-1');
+  const request = acp.messages.find((message) => message.kind === 'permission_request');
+  assert.equal(request?.toolName, 'AskUserQuestion');
+  assert.deepEqual(request?.context, { answerFormat: 'label-lists' });
+  assert.deepEqual(request?.input.questions.map((question: AnyRecord) => [question.question, question.multiSelect,
+    question.options.map((option: AnyRecord) => option.label)]), [
+    ['Which fruits?', true, ['apple', 'pear']], ['Tea or coffee?', false, ['tea', 'coffee']],
+  ]);
+  acp.runtime.permissions?.resolve(request?.requestId, { allow: true, updatedInput: { answers: [['pear', 'figs'], ['coffee']] } });
+  assert.deepEqual(acp.result('form-1'), { action: 'accept', content: { q1: ['2'], q1_other: 'figs', q2: '2' } });
+
+  sendUpdate({ sessionUpdate: 'tool_call_update', ...tool, status: 'completed' });
+  const card = acp.messages.find((message) => message.kind === 'tool_use');
+  assert.equal(card?.toolName, 'AskUserQuestion');
+  assert.deepEqual(card?.toolInput.answers, { 'Which fruits?': 'pear, figs', 'Tea or coffee?': 'coffee' });
+
+  // A dismissed question declines the form; one still open when the turn ends is cancelled.
+  ask('form-2');
+  const second = acp.messages.filter((message) => message.kind === 'permission_request').at(-1);
+  acp.runtime.permissions?.resolve(second?.requestId, { allow: false });
+  assert.deepEqual(acp.result('form-2'), { action: 'decline' });
+  ask('form-3');
+  const prompt = acp.sent.find((frame) => frame.method === 'session/prompt');
+  acp.reply(prompt?.id, { stopReason: 'end_turn' });
+  await acp.run;
+  assert.deepEqual(acp.result('form-3'), { action: 'cancel' });
+});
+
+test('AGY ACP starts without listing models and keeps the session model when the recorded one is gone', async () => {
+  let catalogReads = 0;
+  const config = [
+    { id: 'model', category: 'model', currentValue: 'gemini-4-neon', options: [{ value: 'gemini-4-neon' }, { value: 'gemini-4-hydrogen' }] },
+    { id: 'thought_level', currentValue: 'medium', options: [{ value: 'medium' }, { value: 'high' }] },
+  ];
+  const countReads = { getProviderModels: async () => { catalogReads += 1; return parseAntigravityModelsStdout('gemini-4-neon-high\tNeon (High)'); } };
+  // `agy models` takes seconds; ACP validates the family and level itself.
+  const chosen = createAcpHarness(null, { model: 'gemini-4-hydrogen', effort: 'high' }, config, {}, countReads);
+  await tick();
+  assert.deepEqual(chosen.sent.filter((frame) => frame.method === 'session/set_config_option')
+    .map(({ params }) => [params.configId, params.value]), [['model', 'gemini-4-hydrogen'], ['thought_level', 'high']]);
+  chosen.reply(chosen.sent.find((frame) => frame.method === 'session/prompt')?.id, { stopReason: 'end_turn' });
+  await chosen.run;
+
+  // A model recorded from an old fallback catalog is not offered any more.
+  const stale = createAcpHarness(null, { model: 'gemini-3.8-flash', effort: 'default' }, config, {}, countReads);
+  await tick();
+  assert.deepEqual(stale.sent.filter((frame) => frame.method === 'session/set_config_option'), []);
+  assert.ok(stale.sent.some((frame) => frame.method === 'session/prompt'), 'the turn runs on the session model');
+  stale.reply(stale.sent.find((frame) => frame.method === 'session/prompt')?.id, { stopReason: 'end_turn' });
+  await stale.run;
+  assert.equal(catalogReads, 0);
 });
